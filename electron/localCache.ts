@@ -220,6 +220,17 @@ function initTables() {
   addColumnIfMissing('contactLenses', 'cost', 'cost REAL NOT NULL DEFAULT 0')
   addColumnIfMissing('orders', 'orderCost', 'orderCost REAL')
   addColumnIfMissing('orders', 'contactLensItems', 'contactLensItems TEXT')
+
+  // Offline reads filter on these columns; without indexes every list was a
+  // full table scan, which is noticeable on low-end PCs with a large cache.
+  d.exec(`
+    CREATE INDEX IF NOT EXISTS idx_customers_user_name ON customers(userId, lastName, firstName);
+    CREATE INDEX IF NOT EXISTS idx_prescriptions_customer ON prescriptions(customerId);
+    CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders(userId, createdAt);
+    CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customerId);
+    CREATE INDEX IF NOT EXISTS idx_orders_prescription ON orders(prescriptionId);
+    CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(orderId);
+  `)
 }
 
 // ─── Helper: convert Date fields to ISO strings for SQLite ──────────────────
@@ -615,6 +626,45 @@ export function getLocalPrescription(id: string): any {
 
 export function getLocalPrescriptions(customerId: string): any[] {
   return getDb().prepare('SELECT * FROM prescriptions WHERE customerId=? ORDER BY createdAt DESC').all(customerId)
+}
+
+// Offline twin of the online `prescriptions:list` (no customerId): every
+// prescription of the user's customers, same search fields, same paging and
+// the same `customer` sub-object the Prescriptions page renders.
+export function getLocalPrescriptionsForUser(userId: string, params: { search?: string; page?: number; limit?: number } = {}): { prescriptions: any[]; total: number } {
+  const d = getDb()
+  const from = 'FROM prescriptions p JOIN customers c ON c.id = p.customerId'
+  let where = 'WHERE c.userId=?'
+  const args: any[] = [userId]
+  const s = params.search?.trim()
+  if (s) {
+    const like = `%${s}%`
+    where += ` AND (p.doctorName LIKE ? OR c.firstName LIKE ? OR c.lastName LIKE ? OR (c.firstName || ' ' || c.lastName) LIKE ?)`
+    args.push(like, like, like, like)
+  }
+  const total = (d.prepare(`SELECT COUNT(*) as cnt ${from} ${where}`).get(...args) as any).cnt
+  const page = params.page || 1
+  const limit = params.limit || 10
+  const rows = d.prepare(`SELECT p.*, c.firstName AS _cFirstName, c.lastName AS _cLastName, c.email AS _cEmail
+    ${from} ${where} ORDER BY p.examinationDate DESC LIMIT ? OFFSET ?`).all(...args, limit, (page - 1) * limit) as any[]
+  const prescriptions = rows.map(({ _cFirstName, _cLastName, _cEmail, ...rx }) => ({
+    ...rx,
+    customer: { id: rx.customerId, firstName: _cFirstName, lastName: _cLastName, email: _cEmail },
+  }))
+  return { prescriptions, total }
+}
+
+// Offline twin of `prescriptions:get`: the prescription plus its customer and
+// linked orders, shaped like the Prisma include the details page expects.
+export function getLocalPrescriptionDetails(id: string): any {
+  const d = getDb()
+  const rx = d.prepare('SELECT * FROM prescriptions WHERE id=?').get(id) as any
+  if (!rx) return null
+  rx.hasVLData = Boolean(rx.hasVLData)
+  rx.hasVPData = Boolean(rx.hasVPData)
+  rx.customer = d.prepare('SELECT id, firstName, lastName, email, phone FROM customers WHERE id=?').get(rx.customerId) || null
+  rx.orders = d.prepare('SELECT id, orderNumber, createdAt, status FROM orders WHERE prescriptionId=? ORDER BY createdAt DESC').all(id)
+  return rx
 }
 
 export function getLocalPayments(userId: string, params: any = {}): { payments: any[]; total: number } {

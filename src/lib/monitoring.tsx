@@ -1,31 +1,37 @@
-import * as Sentry from '@sentry/electron/renderer'
 import React from 'react'
 import { rendererLogger } from './logger'
 
 const SENTRY_DSN = import.meta.env.VITE_SENTRY_DSN
-let sentryEnabled = false
+// Loaded on demand: the Sentry SDK is a large chunk of the startup bundle and
+// is only used when a DSN is configured at build time.
+type SentryModule = typeof import('@sentry/electron/renderer')
+let sentry: SentryModule | null = null
 
 export function initRendererMonitoring() {
   if (!SENTRY_DSN) {
     rendererLogger.info('VITE_SENTRY_DSN not set — renderer error tracking disabled')
     return
   }
-  Sentry.init({
-    dsn: SENTRY_DSN,
-    environment: import.meta.env.MODE || 'development',
-    tracesSampleRate: 0.1,
-    beforeSend(event) {
-      if (event.request?.data) delete event.request.data
-      return event
-    },
-  })
-  sentryEnabled = true
-  rendererLogger.info('Renderer Sentry initialised')
+  import('@sentry/electron/renderer')
+    .then((Sentry) => {
+      Sentry.init({
+        dsn: SENTRY_DSN,
+        environment: import.meta.env.MODE || 'development',
+        tracesSampleRate: 0.1,
+        beforeSend(event) {
+          if (event.request?.data) delete event.request.data
+          return event
+        },
+      })
+      sentry = Sentry
+      rendererLogger.info('Renderer Sentry initialised')
+    })
+    .catch((err) => rendererLogger.error('Renderer Sentry failed to load', err))
 }
 
 export function captureRendererError(err: Error, context?: Record<string, unknown>) {
   rendererLogger.error(err.message, err, context)
-  if (sentryEnabled) Sentry.captureException(err, { extra: context })
+  if (sentry) sentry.captureException(err, { extra: context })
 }
 
 // ─── React Error Boundary ────────────────────────────────────────────────────

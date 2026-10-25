@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react'
 import { Language, setLanguage } from './translations'
 import { useAuth } from './auth-context'
+import { warmPrintLogo } from './print-logo'
 
 export interface Settings {
   opticianName: string
@@ -68,6 +69,9 @@ export const SettingsProvider = ({ children }: { children: ReactNode }) => {
     root.classList.add(settings.theme)
     localStorage.setItem('theme', settings.theme)
   }, [settings.theme])
+
+  // Pre-build the print-sized logo so slips don't wait on it at print time.
+  useEffect(() => { warmPrintLogo(settings.logoUrl) }, [settings.logoUrl])
 
   // Fetch settings from DB when authenticated
   useEffect(() => {

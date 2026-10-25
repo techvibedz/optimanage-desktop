@@ -1,6 +1,6 @@
 {
   "name": "optimanage-desktop",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "private": true,
   "main": "dist-electron/main.js",
   "scripts": {
@@ -49,10 +49,6 @@
         "filter": [
           "**/*"
         ]
-      },
-      {
-        "from": ".env",
-        "to": ".env"
       },
       {
         "from": ".env.production",

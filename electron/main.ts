@@ -223,8 +223,8 @@ app.whenReady().then(() => {
         mainWindow?.webContents.send('connectivity:status', online)
         console.log(`[Connectivity] Status changed: ${online ? 'ONLINE' : 'OFFLINE'}`)
         if (online) {
-          markDbReachable()
-          hydrateCurrentUserCache('connectivity-restored').catch(() => {})
+          // Adapter is back — confirm the DB really answers before leaving offline mode.
+          probeDb().catch(() => {})
         } else {
           markDbUnreachable()
         }
@@ -232,10 +232,18 @@ app.whenReady().then(() => {
     } catch { /* ignore */ }
   }
   setInterval(checkConnectivity, 3000)
-  // Initial check after a short delay (let the window load first)
+  // While the DB is unreachable but an adapter is up, keep probing in the
+  // background (never on a user request) so we notice when it comes back.
+  setInterval(() => {
+    if (!dbReachable && syncManager.isOnline()) probeDb().catch(() => {})
+  }, 10_000)
+  // Initial check after a short delay (let the window load first). Probe
+  // before hydrating so an offline start drops to the local cache right away.
   setTimeout(() => {
     checkConnectivity()
-    hydrateCurrentUserCache('app-start-session-restore', true).catch(() => {})
+    probeDb()
+      .then(ok => { if (ok) hydrateCurrentUserCache('app-start-session-restore', true).catch(() => {}) })
+      .catch(() => {})
   }, 1000)
 
   ipcMain.handle('connectivity:check', () => {
@@ -246,7 +254,7 @@ app.whenReady().then(() => {
   ipcMain.handle('sync:status', () => ({
     pendingItems: currentUser?.id ? syncManager.getQueueLengthForUser(currentUser.id) : syncManager.getQueueLength(),
     quarantinedItems: syncManager.getQuarantineLength(),
-    isOnline: syncManager.isOnline(),
+    isOnline: isDbAvailable(),
     syncing: syncInProgress,
   }))
 
@@ -319,7 +327,7 @@ app.whenReady().then(() => {
       return {
         pendingItems: uid ? syncManager.getQueueLengthForUser(uid) : syncManager.getQueueLength(),
         quarantinedItems: syncManager.getQuarantineLength(),
-        isOnline: syncManager.isOnline(),
+        isOnline: isDbAvailable(),
         items, unresolvedPayments,
       }
     } catch (err: any) {
@@ -390,7 +398,7 @@ app.whenReady().then(() => {
     return {
       success: ok,
       pendingItems: currentUser?.id ? syncManager.getQueueLengthForUser(currentUser.id) : syncManager.getQueueLength(),
-      isOnline: syncManager.isOnline(),
+      isOnline: isDbAvailable(),
     }
   })
 
@@ -408,7 +416,7 @@ app.whenReady().then(() => {
 
   // Push queue/progress state to the renderer's sync banner.
   const sendSyncStatus = (s: { pendingItems: number; syncing: boolean; done?: number; total?: number }) => {
-    mainWindow?.webContents.send('sync:status', { isOnline: syncManager.isOnline(), ...s })
+    mainWindow?.webContents.send('sync:status', { isOnline: isDbAvailable(), ...s })
   }
 
   async function processSyncQueue() {
@@ -1183,15 +1191,22 @@ function saveSession(user: { id: string; email: string; name: string; role: stri
 }
 
 let currentUser = loadSession()
+const HYDRATE_MIN_INTERVAL_MS = 5 * 60_000
+const HYDRATE_TIMEOUT_MS = 120_000
 let lastHydrateAt = 0
 let hydrateInProgress = false
 let dbReachable = true
 let lastDbFailAt = 0
 
+// net.isOnline() only says a network adapter is up — on Windows that stays
+// true on Wi-Fi without internet, with a VPN or a virtual adapter. Once a DB
+// call fails we therefore stay on the local cache until a background probe
+// (below) actually reaches the database. The old rule re-tried the cloud on
+// the next user request every 15s, so offline lists kept stalling for the
+// full query timeout before falling back to the local cache.
 function isDbAvailable(): boolean {
   if (!syncManager.isOnline()) return false
-  if (!dbReachable && Date.now() - lastDbFailAt < 15_000) return false
-  return true
+  return dbReachable
 }
 
 function markDbUnreachable() {
@@ -1204,18 +1219,67 @@ function markDbUnreachable() {
 }
 
 function markDbReachable() {
+  const wasReachable = dbReachable
   dbReachable = true
+  if (!wasReachable) {
+    mainWindow?.webContents.send('connectivity:status', true)
+  }
+}
+
+const DB_PROBE_TIMEOUT_MS = 4_000
+// Upper bounds for ONLINE reads (writes are never timed out — a write that
+// commits after we gave up would be duplicated by the offline queue). Without
+// these, a connection that dies mid-request hangs the page until the OS TCP
+// timeout; with them the handler falls back to the local cache.
+const READ_TIMEOUT_MS = 8_000
+const REPORT_TIMEOUT_MS = 15_000 // dashboard / profit aggregates over many rows
+let dbProbeInFlight: Promise<boolean> | null = null
+
+// Cheap round-trip to the cloud DB. The only thing that brings the app back
+// online after markDbUnreachable(), so user-facing reads never pay for it.
+function probeDb(): Promise<boolean> {
+  if (dbProbeInFlight) return dbProbeInFlight
+  dbProbeInFlight = (async () => {
+    if (!syncManager.isOnline()) return false
+    try {
+      await syncManager.withTimeout(prisma.$queryRaw`SELECT 1`, DB_PROBE_TIMEOUT_MS, 'db:probe')
+      const cameBack = !dbReachable
+      markDbReachable()
+      if (cameBack) {
+        console.log(`[Connectivity] Database reachable again after ${Math.round((Date.now() - lastDbFailAt) / 1000)}s`)
+        // Back after an outage → refresh now; other devices may have changed data.
+        hydrateCurrentUserCache('db-reachable', true).catch(() => {})
+      }
+      return true
+    } catch (err: any) {
+      if (isNetworkError(err)) markDbUnreachable()
+      else markDbReachable() // DB answered (e.g. with an error) → it is reachable
+      return dbReachable
+    } finally {
+      dbProbeInFlight = null
+    }
+  })()
+  return dbProbeInFlight
 }
 
 async function hydrateCurrentUserCache(reason: string, force = false): Promise<boolean> {
   if (!currentUser) return false
-  if (!syncManager.isOnline()) return false
+  // Not just the adapter: a hydrate against an unreachable DB hangs 9 queries
+  // and holds Prisma's connections, which then delays every later request.
+  if (!isDbAvailable()) return false
   const now = Date.now()
-  if (!force && (hydrateInProgress || now - lastHydrateAt < 30_000)) return false
+  // A hydrate re-downloads the user's ENTIRE dataset (every customer, order,
+  // payment, prescription…) and rewrites the SQLite mirror on the main
+  // process. Online handlers already cache each record they read or sync, so
+  // background refreshes only need to run occasionally — not every 30s, which
+  // with the dashboard + post-sync triggers meant near-constant re-downloads.
+  if (!force && (hydrateInProgress || now - lastHydrateAt < HYDRATE_MIN_INTERVAL_MS)) return false
   hydrateInProgress = true
   try {
     console.log(`[LocalCache] Hydrating cache (${reason}) for user ${currentUser.id}`)
-    await localCache.hydrateCache(prisma, currentUser.id)
+    // Bounded so a connection that dies mid-download can't leave
+    // hydrateInProgress stuck (which blocked every later hydrate).
+    await syncManager.withTimeout(localCache.hydrateCache(prisma, currentUser.id), HYDRATE_TIMEOUT_MS, 'hydrateCache')
     lastHydrateAt = Date.now()
     mainWindow?.webContents.send('sync:status', {
       pendingItems: currentUser?.id ? syncManager.getQueueLengthForUser(currentUser.id) : syncManager.getQueueLength(),
@@ -1723,7 +1787,7 @@ function registerIpcHandlers() {
       else if (paymentStatus === 'unpaid') { where.balanceDue = { gt: 0 }; where.depositAmount = { equals: 0 } }
 
       const offset = (page - 1) * limit
-      const [total, orders] = await Promise.all([
+      const [total, orders] = await syncManager.withTimeout(Promise.all([
         prisma.order.count({ where }),
         prisma.order.findMany({
           where,
@@ -1739,15 +1803,14 @@ function registerIpcHandlers() {
           skip: offset,
           take: limit,
         }),
-      ])
+      ]), READ_TIMEOUT_MS, 'orders:list')
 
-      // Cache returned data so offline copy stays fresh
-      try {
-        for (const o of orders) {
-          localCache.cacheOrder(o)
-          if (o.customer) localCache.cacheCustomer(o.customer)
-        }
-      } catch {}
+      // Cache returned data so offline copy stays fresh. Orders only: the
+      // customer here is a partial select without userId, so caching it threw
+      // (NOT NULL) and aborted the loop after the FIRST order of every page.
+      for (const o of orders) {
+        try { localCache.cacheOrder(o) } catch {}
+      }
       markDbReachable()
       return { data: { orders, pagination: { total, pages: Math.ceil(total / limit), page, limit } } }
     } catch (err: any) {
@@ -1775,10 +1838,10 @@ function registerIpcHandlers() {
   ipcMain.handle('orders:get', async (_e, id: string) => {
     try {
       requireDb()
-      const data = await prisma.order.findUnique({
+      const data = await syncManager.withTimeout<any>(prisma.order.findUnique({
         where: { id },
         include: { customer: true, prescription: true, frame: true, lensType: true, payments: true, vlRightEyeLensType: true, vlLeftEyeLensType: true, vpRightEyeLensType: true, vpLeftEyeLensType: true },
-      })
+      }), READ_TIMEOUT_MS, 'orders:get')
       markDbReachable()
       if (data) {
         localCache.cacheOrder(data)
@@ -1994,7 +2057,7 @@ function registerIpcHandlers() {
       }
 
       const offset = (page - 1) * limit
-      const [total, prescriptions] = await Promise.all([
+      const [total, prescriptions] = await syncManager.withTimeout(Promise.all([
         prisma.prescription.count({ where }),
         prisma.prescription.findMany({
           where,
@@ -2003,33 +2066,55 @@ function registerIpcHandlers() {
           skip: offset,
           take: limit,
         }),
-      ])
+      ]), 5_000, 'prescriptions:list')
 
       markDbReachable()
+      try { for (const rx of prescriptions) localCache.cachePrescription(rx) } catch {}
       return { data: { prescriptions, pagination: { total, pages: Math.ceil(total / limit), page, limit } } }
     } catch (err: any) {
       if (isNetworkError(err)) {
         if (!err._offlineFastPath) markDbUnreachable()
-        const prescriptions = params.customerId
-          ? localCache.getLocalPrescriptions(params.customerId)
-          : []
-        return { data: { prescriptions, pagination: { total: prescriptions.length, pages: 1, page: 1, limit: prescriptions.length } } }
+        if (params.customerId) {
+          const prescriptions = localCache.getLocalPrescriptions(params.customerId)
+          return { data: { prescriptions, pagination: { total: prescriptions.length, pages: 1, page: 1, limit: prescriptions.length } } }
+        }
+        // The Prescriptions page lists all of the user's prescriptions — this
+        // used to return [] offline, so the page showed nothing.
+        const page = params.page || 1
+        const limit = params.limit || 10
+        const { prescriptions, total } = localCache.getLocalPrescriptionsForUser(params.userId, { search: params.search, page, limit })
+        return { data: { prescriptions, pagination: { total, pages: Math.max(1, Math.ceil(total / limit)), page, limit } } }
       }
       return { error: err.message }
     }
   })
 
   ipcMain.handle('prescriptions:get', async (_e, id: string) => {
+    const fromCache = () => {
+      const data = localCache.getLocalPrescriptionDetails(id)
+      return data ? { data } : { error: 'Prescription not found' }
+    }
+    // Created offline and not synced yet → only the local cache knows it.
+    if (typeof id === 'string' && id.startsWith('local_')) return fromCache()
     try {
-      const data = await prisma.prescription.findUnique({
+      requireDb()
+      const data = await syncManager.withTimeout<any>(prisma.prescription.findUnique({
         where: { id },
         include: { customer: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } }, orders: { select: { id: true, orderNumber: true, createdAt: true, status: true } } },
-      })
+      }), 5_000, 'prescriptions:get')
+      markDbReachable()
       if (!data) return { error: 'Prescription not found' }
-      localCache.cachePrescription(data)
-      if (data.customer) localCache.cacheCustomer(data.customer)
+      // Only the prescription: `data.customer` is a partial select (no userId),
+      // and re-caching it would fail NOT NULL / wipe the cached full record.
+      try { localCache.cachePrescription(data) } catch {}
       return { data }
-    } catch (err: any) { return { error: err.message } }
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        return fromCache()
+      }
+      return { error: err.message }
+    }
   })
 
   ipcMain.handle('prescriptions:create', async (_e, prescription: any) => {
@@ -2349,7 +2434,7 @@ function registerIpcHandlers() {
       }
 
       const offset = (page - 1) * limit
-      const [total, payments, agg] = await Promise.all([
+      const [total, payments, agg] = await syncManager.withTimeout(Promise.all([
         prisma.payment.count({ where }),
         prisma.payment.findMany({
           where,
@@ -2359,7 +2444,7 @@ function registerIpcHandlers() {
           take: limit,
         }),
         prisma.payment.aggregate({ where, _sum: { amount: true } }),
-      ])
+      ]), READ_TIMEOUT_MS, 'payments:list')
 
       markDbReachable()
       try { for (const p of payments) localCache.cachePayment(p) } catch {}
@@ -2451,10 +2536,10 @@ function registerIpcHandlers() {
       if (category && category !== 'all') where.category = category
 
       const offset = (page - 1) * limit
-      const [total, expenses] = await Promise.all([
+      const [total, expenses] = await syncManager.withTimeout(Promise.all([
         prisma.expense.count({ where }),
         prisma.expense.findMany({ where, orderBy: { date: 'desc' }, skip: offset, take: limit }),
-      ])
+      ]), READ_TIMEOUT_MS, 'expenses:list')
 
       try { for (const e of expenses) localCache.cacheExpense(e) } catch {}
 
@@ -2542,7 +2627,7 @@ function registerIpcHandlers() {
   ipcMain.handle('settings:get', async (_e, userId: string) => {
     try {
       requireDb()
-      let data = await prisma.setting.findUnique({ where: { userId } })
+      let data = await syncManager.withTimeout<any>(prisma.setting.findUnique({ where: { userId } }), READ_TIMEOUT_MS, 'settings:get')
       if (!data) {
         data = await prisma.setting.create({
           data: {
@@ -2600,10 +2685,11 @@ function registerIpcHandlers() {
   // ── Users (Admin) ─────────────────────────────────────────────────────────
   ipcMain.handle('users:list', async () => {
     try {
-      const data = await prisma.user.findMany({
+      requireDb()
+      const data = await syncManager.withTimeout<any[]>(prisma.user.findMany({
         select: { id: true, name: true, email: true, role: true, createdAt: true, updatedAt: true },
         orderBy: { createdAt: 'desc' },
-      })
+      }), READ_TIMEOUT_MS, 'users:list')
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -2680,13 +2766,18 @@ function registerIpcHandlers() {
         ],
       }
 
-      const [orders, paymentsAgg, expenseAgg] = await Promise.all([
+      const [orders, paymentsAgg, expenseAgg] = await syncManager.withTimeout(Promise.all([
         prisma.order.findMany({
           where: orderWhere,
           select: {
             totalPrice: true, orderCost: true,
             vlRightEyeLensQuantity: true, vlLeftEyeLensQuantity: true, vpRightEyeLensQuantity: true, vpLeftEyeLensQuantity: true,
-            prescription: true,
+            // Only the powers the lens-cost estimate reads (profit.ts) — the
+            // full prescription row was ~35 columns × every order in range.
+            prescription: { select: {
+              vlRightEyeSphere: true, vlRightEyeCylinder: true, vlLeftEyeSphere: true, vlLeftEyeCylinder: true,
+              vpRightEyeSphere: true, vpRightEyeCylinder: true, vpLeftEyeSphere: true, vpLeftEyeCylinder: true,
+            } },
             lensType: { select: { baseCost: true, priceRanges: true } },
             vlRightEyeLensType: { select: { baseCost: true, priceRanges: true } },
             vlLeftEyeLensType: { select: { baseCost: true, priceRanges: true } },
@@ -2696,7 +2787,7 @@ function registerIpcHandlers() {
         }),
         prisma.payment.aggregate({ where: paymentWhere, _sum: { amount: true } }),
         prisma.expense.aggregate({ where: expenseWhere, _sum: { amount: true } }),
-      ])
+      ]), REPORT_TIMEOUT_MS, 'orders:profitSummary')
 
       let cogs = 0
       for (const o of orders) cogs += effectiveOrderCogs(o)
@@ -2818,7 +2909,7 @@ function registerIpcHandlers() {
         )
       }
 
-      const results = await Promise.all(queries)
+      const results = await syncManager.withTimeout(Promise.all(queries), REPORT_TIMEOUT_MS, 'dashboard:stats')
       const totalCustomers = results[0]
       const filteredOrders = results[1]
       const totalPrescriptions = results[2]
@@ -2929,23 +3020,25 @@ function registerIpcHandlers() {
           break
       }
 
-      const payments = await prisma.payment.findMany({
-        where: {
-          OR: [{ order: { userId } }, { userId }],
-          paymentDate: { gte: startDate, lte: endDate },
-        },
-        select: { amount: true, paymentDate: true },
-        orderBy: { paymentDate: 'asc' },
-      })
-
-      const expenses = await prisma.expense.findMany({
-        where: {
-          userId,
-          date: { gte: startDate, lte: endDate },
-        },
-        select: { amount: true, date: true },
-        orderBy: { date: 'asc' },
-      })
+      // In parallel — these used to run back to back (two full round trips).
+      const [payments, expenses] = await syncManager.withTimeout(Promise.all([
+        prisma.payment.findMany({
+          where: {
+            OR: [{ order: { userId } }, { userId }],
+            paymentDate: { gte: startDate, lte: endDate },
+          },
+          select: { amount: true, paymentDate: true },
+          orderBy: { paymentDate: 'asc' },
+        }),
+        prisma.expense.findMany({
+          where: {
+            userId,
+            date: { gte: startDate, lte: endDate },
+          },
+          select: { amount: true, date: true },
+          orderBy: { date: 'asc' },
+        }),
+      ]), REPORT_TIMEOUT_MS, 'dashboard:revenueTimeline')
 
       // Group by day
       const dayMap = new Map<string, { revenue: number; expenses: number }>()
@@ -2996,7 +3089,7 @@ function registerIpcHandlers() {
     try {
       requireDb()
       const { userId, limit = 10 } = params
-      const [recentOrders, recentCustomers, recentPayments] = await Promise.all([
+      const [recentOrders, recentCustomers, recentPayments] = await syncManager.withTimeout(Promise.all([
         prisma.order.findMany({
           where: { userId },
           include: { customer: { select: { firstName: true, lastName: true } } },
@@ -3014,7 +3107,7 @@ function registerIpcHandlers() {
           orderBy: { createdAt: 'desc' },
           take: limit,
         }),
-      ])
+      ]), READ_TIMEOUT_MS, 'dashboard:recentActivity')
 
       // Merge into a single activity feed sorted by date
       const activities: any[] = []

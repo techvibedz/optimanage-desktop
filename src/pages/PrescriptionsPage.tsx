@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '@/lib/auth-context'
 import { useTranslation } from '@/lib/use-translation'
+import { useConnectivityRefresh } from '@/lib/use-connectivity-refresh'
 import { toast } from 'sonner'
 import { Plus, Search, FileText, Trash2, Eye } from 'lucide-react'
 
@@ -25,15 +26,27 @@ export default function PrescriptionsPage() {
     pdRight: '', pdLeft: '', notes: '',
   })
 
-  useEffect(() => { fetchPrescriptions() }, [page, search])
+  const requestIdRef = useRef(0)
+  const hasDataRef = useRef(false)
+
+  // Debounced while typing; page changes load immediately.
+  useEffect(() => {
+    const timer = setTimeout(() => { fetchPrescriptions() }, search ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [page, search])
+  // Re-load when going offline/online so the list switches to/from the local cache.
+  useConnectivityRefresh(useCallback(() => { fetchPrescriptions() }, [page, search]))
 
   const fetchPrescriptions = async () => {
     if (!user?.id) return
-    setLoading(true)
+    const requestId = ++requestIdRef.current
+    if (!hasDataRef.current) setLoading(true)
     const result = await window.electronAPI.getPrescriptions({ userId: user.id, page, limit: 10, search })
+    if (requestId !== requestIdRef.current) return
     if (result.data) {
       setPrescriptions(result.data.prescriptions || [])
       setTotalPages(result.data.pagination?.pages || 1)
+      hasDataRef.current = true
     }
     setLoading(false)
   }

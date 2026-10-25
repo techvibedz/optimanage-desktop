@@ -9,6 +9,7 @@ import {
   ChevronDown, Check, FileText, ScanLine, Loader2, Camera, Video, ListPlus, Pencil
 } from 'lucide-react'
 import OrderSlip from '@/components/print/OrderSlip'
+import SlipPrintPortal from '@/components/print/SlipPrintPortal'
 import { lensUnitCost, matchRange, parseRanges } from '@/lib/profit'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -61,13 +62,20 @@ function CustomerSearch({ customers, value, onChange, t }: {
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
-  const selected = customers.find(c => c.id === value)
-  const filtered = customers.filter(c => {
-    if (!query.trim()) return true
-    const q = query.toLowerCase()
-    return `${c.firstName} ${c.lastName}`.toLowerCase().includes(q) ||
-      c.phone?.toLowerCase().includes(q) || c.email?.toLowerCase().includes(q)
-  })
+  const selected = useMemo(() => customers.find(c => c.id === value), [customers, value])
+  // Filtering only when the list or query changes — this component re-renders
+  // with every keystroke anywhere in the (large) order form.
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return customers
+    return customers.filter(c =>
+      `${c.firstName} ${c.lastName}`.toLowerCase().includes(q) ||
+      c.phone?.toLowerCase().includes(q) || c.email?.toLowerCase().includes(q))
+  }, [customers, query])
+  // Mounting every customer (thousands) on open froze the dropdown on low-end
+  // PCs. Show the first matches; typing narrows the list to the one you want.
+  const MAX_VISIBLE = 100
+  const visible = filtered.length > MAX_VISIBLE ? filtered.slice(0, MAX_VISIBLE) : filtered
 
   useEffect(() => {
     const handler = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false) }
@@ -103,7 +111,7 @@ function CustomerSearch({ customers, value, onChange, t }: {
           <div className="max-h-56 overflow-y-auto">
             {filtered.length === 0 ? (
               <div className="p-3 text-sm text-muted-foreground text-center">{t('orders.noCustomersFound')}</div>
-            ) : filtered.map(c => (
+            ) : visible.map(c => (
               <div key={c.id}
                 className={`px-3 py-2.5 text-sm cursor-pointer hover:bg-muted/50 flex items-center justify-between ${c.id === value ? 'bg-primary/10 text-primary' : ''}`}
                 onClick={() => { onChange(c.id); setOpen(false); setQuery('') }}>
@@ -114,6 +122,11 @@ function CustomerSearch({ customers, value, onChange, t }: {
                 {c.id === value && <Check className="h-4 w-4" />}
               </div>
             ))}
+            {filtered.length > visible.length && (
+              <div className="px-3 py-2 text-xs text-muted-foreground text-center border-t border-border">
+                {t('orders.moreCustomersHint').replace('{shown}', String(visible.length)).replace('{total}', String(filtered.length))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1042,19 +1055,7 @@ export default function CreateOrderPage() {
   // ─── Render ─────────────────────────────────────────────────────────────
   return (
     <>
-    <style>{`
-      @media print {
-        html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
-        #root { visibility: hidden !important; height: 0 !important; overflow: hidden !important; }
-        .print-slip-single, .print-slip-single * { visibility: visible !important; }
-        .print-slip-single { position: fixed !important; left: 0 !important; top: 0 !important; width: 148mm !important; height: 210mm !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; z-index: 99999 !important; }
-        .print-slip-batch, .print-slip-batch * { visibility: visible !important; }
-        .print-slip-batch { position: absolute !important; left: 0 !important; top: 0 !important; width: 148mm !important; height: auto !important; margin: 0 !important; padding: 0 !important; overflow: visible !important; z-index: 99999 !important; }
-        .print-slip-batch > div { page-break-after: always; }
-        .print-slip-batch > div:last-child { page-break-after: auto; }
-        @page { size: A5 portrait; margin: 0mm 0mm 4mm 0mm; }
-      }
-    `}</style>
+    {/* Print styles live in SlipPrintPortal (rendered only while a slip is queued for printing). */}
     <div className="max-w-5xl mx-auto pb-12">
       <div className="page-header">
         <div className="flex items-center justify-between">
@@ -1915,20 +1916,16 @@ export default function CreateOrderPage() {
 
       {/* Hidden print content — single order */}
       {createdOrder && createdOrders.length === 0 && (
-        <div className="print-slip-single" style={{ position: 'absolute', top: 0, left: 0, width: '148mm', height: '210mm', visibility: 'hidden' }}>
+        <SlipPrintPortal>
           <OrderSlip order={createdOrder} />
-        </div>
+        </SlipPrintPortal>
       )}
 
       {/* Hidden print content — batch orders (each on its own A5 page) */}
       {createdOrders.length > 0 && (
-        <div className="print-slip-batch" style={{ position: 'absolute', top: 0, left: 0, width: '148mm', visibility: 'hidden' }}>
-          {createdOrders.map((o, i) => (
-            <div key={o.id} style={{ height: '210mm', pageBreakAfter: i < createdOrders.length - 1 ? 'always' : 'auto' }}>
-              <OrderSlip order={o} />
-            </div>
-          ))}
-        </div>
+        <SlipPrintPortal>
+          {createdOrders.map(o => <OrderSlip key={o.id} order={o} />)}
+        </SlipPrintPortal>
       )}
 
       {/* ── Live Camera Scanner Modal ─────────────────────────────────────── */}

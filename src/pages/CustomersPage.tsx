@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { useAuth } from '@/lib/auth-context'
 import { useTranslation } from '@/lib/use-translation'
 import { useConnectivityRefresh } from '@/lib/use-connectivity-refresh'
@@ -15,14 +15,38 @@ export default function CustomersPage() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [form, setForm] = useState({ firstName: '', lastName: '', phone: '', email: '', dateOfBirth: '', address: '' })
 
-  useEffect(() => { fetchCustomers() }, [search])
+  const requestIdRef = useRef(0)
+  const hasDataRef = useRef(false)
+
+  // Render one page at a time. The list is the whole customer base (thousands
+  // of rows, each with two icon buttons) — mounting all of it made this page
+  // slow to open on low-end PCs. Search still runs in the database.
+  const PAGE_SIZE = 50
+  const [page, setPage] = useState(1)
+  const totalPages = Math.max(1, Math.ceil(customers.length / PAGE_SIZE))
+  const pageRows = customers.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  useEffect(() => { setPage(1) }, [search])
+  useEffect(() => { if (page > totalPages) setPage(totalPages) }, [page, totalPages])
+
+  // Debounced: one query per pause in typing instead of one per keystroke.
+  useEffect(() => {
+    const timer = setTimeout(() => { fetchCustomers() }, search ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [search])
   useConnectivityRefresh(useCallback(() => { fetchCustomers() }, [search]))
 
   const fetchCustomers = async () => {
     if (!user?.id) return
-    setLoading(true)
+    const requestId = ++requestIdRef.current
+    // Skeleton only for the first load — later refreshes keep the rows on screen.
+    if (!hasDataRef.current) setLoading(true)
     const result = await window.electronAPI.getCustomers({ userId: user.id, query: search })
-    if (result.data) setCustomers(result.data)
+    // A newer request was fired while this one ran → drop the stale result.
+    if (requestId !== requestIdRef.current) return
+    if (result.data) {
+      setCustomers(result.data)
+      hasDataRef.current = true
+    }
     setLoading(false)
   }
 
@@ -142,6 +166,7 @@ export default function CustomersPage() {
             <p className="empty-state-title">{t('customers.noCustomers')}</p>
           </div>
         ) : (
+          <>
           <table className="data-table">
             <thead>
               <tr>
@@ -152,7 +177,7 @@ export default function CustomersPage() {
               </tr>
             </thead>
             <tbody>
-              {customers.map(c => (
+              {pageRows.map(c => (
                 <tr key={c.id}>
                   <td className="font-medium">{c.firstName} {c.lastName}</td>
                   <td>{c.phone || '-'}</td>
@@ -171,6 +196,16 @@ export default function CustomersPage() {
               ))}
             </tbody>
           </table>
+          {totalPages > 1 && (
+            <div className="pagination">
+              <div className="pagination-info">{t('common.pageXofY', { page, total: totalPages })}</div>
+              <div className="pagination-buttons">
+                <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1} className="pagination-btn">{t('common.previous')}</button>
+                <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="pagination-btn">{t('common.next')}</button>
+              </div>
+            </div>
+          )}
+          </>
         )}
       </div>
     </div>

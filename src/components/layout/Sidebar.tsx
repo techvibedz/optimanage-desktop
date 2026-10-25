@@ -1,11 +1,14 @@
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { useAuth } from '@/lib/auth-context'
 import { useTranslation } from '@/lib/use-translation'
 import { useSettings } from '@/lib/settings-context'
 import { processScannedCode } from '@/lib/useBarcodeScanner'
-import CameraBarcodeScanner from '@/components/CameraBarcodeScanner'
-import MobileScannerModal from '@/components/MobileScannerModal'
+// Loaded on first open: the camera scanner pulls in the ZXing decoder (~400KB)
+// and the pairing modal a QR generator — together over half of the startup
+// bundle, parsed on every launch even if the scanners are never used.
+const CameraBarcodeScanner = lazy(() => import('@/components/CameraBarcodeScanner'))
+const MobileScannerModal = lazy(() => import('@/components/MobileScannerModal'))
 import {
   LayoutDashboard, Users, ShoppingCart, FileText, CreditCard,
   Package, Settings, Eye, LogOut, BarChart3, Sun, Moon, Zap, ScanLine, Smartphone, Calculator
@@ -35,6 +38,10 @@ export default function Sidebar() {
   const [scannerOpen, setScannerOpen] = useState(false)
   const [mobileScannerOpen, setMobileScannerOpen] = useState(false)
   const [mobileScannerCount, setMobileScannerCount] = useState(0)
+  const [scannerUsed, setScannerUsed] = useState(false)
+  const [mobileScannerUsed, setMobileScannerUsed] = useState(false)
+  useEffect(() => { if (scannerOpen) setScannerUsed(true) }, [scannerOpen])
+  useEffect(() => { if (mobileScannerOpen) setMobileScannerUsed(true) }, [mobileScannerOpen])
 
   // Seed initial count + subscribe to live changes (no need to open the modal).
   useEffect(() => {
@@ -151,16 +158,25 @@ export default function Sidebar() {
         </div>
       </div>
 
-      <CameraBarcodeScanner
-        open={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        onDetected={handleScanned}
-      />
+      {/* Mounted from the first open on, so open/close behaves exactly as before. */}
+      {scannerUsed && (
+        <Suspense fallback={null}>
+          <CameraBarcodeScanner
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            onDetected={handleScanned}
+          />
+        </Suspense>
+      )}
 
-      <MobileScannerModal
-        open={mobileScannerOpen}
-        onClose={() => setMobileScannerOpen(false)}
-      />
+      {mobileScannerUsed && (
+        <Suspense fallback={null}>
+          <MobileScannerModal
+            open={mobileScannerOpen}
+            onClose={() => setMobileScannerOpen(false)}
+          />
+        </Suspense>
+      )}
     </aside>
   )
 }

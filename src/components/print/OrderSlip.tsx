@@ -2,6 +2,7 @@ import { useSettings } from '@/lib/settings-context'
 import { useTranslation } from '@/lib/use-translation'
 import { useRef, useLayoutEffect, useState } from 'react'
 import Barcode from './Barcode'
+import { usePrintLogo } from '@/lib/print-logo'
 
 interface LensTypeInfo { name: string }
 
@@ -41,6 +42,8 @@ interface OrderSlipProps {
 export default function OrderSlip({ order }: OrderSlipProps) {
   const { settings } = useSettings()
   const { language } = useTranslation()
+  // Same logo, print-sized (the stored one can be a multi-MB upload).
+  const logoSrc = usePrintLogo(settings.logoUrl)
   const locale = language === 'fr' ? 'fr-FR' : 'en-US'
 
   const fmt = (n: number) => new Intl.NumberFormat('fr-DZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n) + ' DA'
@@ -99,7 +102,7 @@ export default function OrderSlip({ order }: OrderSlipProps) {
         <tbody>
           <tr>
             <td style={{ verticalAlign: 'middle', overflow: 'hidden' }}>
-              {settings.logoUrl && <img src={settings.logoUrl} alt="" style={{ width: fs('9mm', '10mm', '11mm'), height: fs('9mm', '10mm', '11mm'), objectFit: 'contain' }} />}
+              {settings.logoUrl && <img src={logoSrc} alt="" style={{ width: fs('9mm', '10mm', '11mm'), height: fs('9mm', '10mm', '11mm'), objectFit: 'contain' }} />}
             </td>
             <td style={{ verticalAlign: 'middle', paddingLeft: '2mm', overflow: 'hidden' }}>
               <div style={{ fontSize: fs('9.5pt', '10pt', '11pt'), fontWeight: 800, lineHeight: '1.15', overflowWrap: 'break-word' }}>{settings.opticianName || 'OptiManage'}</div>

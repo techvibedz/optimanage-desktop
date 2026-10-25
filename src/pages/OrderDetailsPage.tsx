@@ -12,6 +12,7 @@ import {
   FileText, Loader2
 } from 'lucide-react'
 import OrderSlip from '@/components/print/OrderSlip'
+import SlipPrintPortal from '@/components/print/SlipPrintPortal'
 
 export default function OrderDetailsPage() {
   const { id } = useParams<{ id: string }>()
@@ -366,15 +367,6 @@ export default function OrderDetailsPage() {
 
   return (
     <>
-      <style>{`
-        @media print {
-          html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
-          #root { visibility: hidden !important; height: 0 !important; overflow: hidden !important; }
-          .print-slip-content, .print-slip-content * { visibility: visible !important; }
-          .print-slip-content { position: fixed !important; left: 0 !important; top: 0 !important; width: 148mm !important; height: 210mm !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; z-index: 99999 !important; }
-          @page { size: A5 portrait; margin: 0mm 0mm 4mm 0mm; }
-        }
-      `}</style>
       {/* Print overlay */}
       {showPrintSlip && (
         <div className="print-overlay fixed inset-0 z-[9999] bg-white" style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
@@ -395,10 +387,10 @@ export default function OrderDetailsPage() {
         </div>
       )}
 
-      {/* Hidden print target — always in DOM, outside overlay */}
-      <div className="print-slip-content" style={{ position: 'absolute', left: '-9999px', top: 0, width: '148mm', height: '210mm' }}>
+      {/* Hidden print target — always in DOM, outside overlay (and outside #root) */}
+      <SlipPrintPortal>
         <OrderSlip order={order} />
-      </div>
+      </SlipPrintPortal>
 
       <div className="space-y-6">
         {/* Header */}
