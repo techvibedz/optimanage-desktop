@@ -562,6 +562,7 @@ app.whenReady().then(() => {
             const alreadySynced = localCache.getLocalIdMapping(p.localId)
             if (alreadySynced) {
               console.log(`[Sync] Order ${p.localId} already synced → ${alreadySynced}, skipping`)
+              await ensureAdoptedDeposit(alreadySynced, p, runUserId)
               localCache.deleteLocalOrder(p.localId)
               return { id: alreadySynced }
             }
@@ -631,6 +632,7 @@ app.whenReady().then(() => {
             if (existingByNumber) {
               if (existingByNumber.customerId === picked.customerId) {
                 console.log(`[Sync] Order ${preferredNumber} already on server (${existingByNumber.id}), adopting`)
+                await ensureAdoptedDeposit(existingByNumber.id, p, picked.userId)
                 if (p.localId) {
                   localCache.cacheLocalIdMapping(p.localId, existingByNumber.id, 'order')
                   localCache.deleteLocalOrder(p.localId)
@@ -648,6 +650,7 @@ app.whenReady().then(() => {
               })
               if (twin) {
                 console.log(`[Sync] Offline order matches existing server order ${twin.orderNumber} (${twin.id}) — adopting instead of duplicating`)
+                await ensureAdoptedDeposit(twin.id, p, picked.userId)
                 if (p.localId) {
                   localCache.cacheLocalIdMapping(p.localId, twin.id, 'order')
                   localCache.deleteLocalOrder(p.localId)
@@ -659,26 +662,16 @@ app.whenReady().then(() => {
             }
           }
 
-          const data = await createOrderSafe(picked, { preferredNumber: picked.orderNumber })
+          // The deposit is written in the SAME insert as the order (stamped with
+          // the order's original creation date so revenue lands on the right
+          // day). Two separate writes let a timeout between them leave the
+          // order "paid" with no payment record.
+          attachDepositPayment(picked, { amount: depositAmount, paymentDate: picked.createdAt || new Date(), createdAt: picked.createdAt, userId: picked.userId })
+          const data = await createOrderSafe(picked, { preferredNumber: picked.orderNumber, include: { payments: true } })
           // Cache the synced order immediately — offline reads must not depend
           // on the (now throttled) full re-hydrate.
           localCache.cacheOrder(data)
-          if (depositAmount > 0) {
-            // Stamp the deposit with the order's original creation date so
-            // revenue lands on the correct day, not the sync day.
-            const depositDate = picked.createdAt || data.createdAt
-            // Deterministic receipt key (one deposit per order) makes this insert
-            // idempotent: if a prior attempt created the order but this handler was
-            // retried, the deposit is recognised instead of inserted twice.
-            const depositReceipt = `DEP-${data.id}`
-            const existingDeposit = await prisma.payment.findUnique({ where: { receiptNumber: depositReceipt }, select: { id: true } })
-            if (!existingDeposit) {
-              const deposit = await prisma.payment.create({
-                data: { orderId: data.id, amount: depositAmount, paymentMethod: 'cash', receiptNumber: depositReceipt, reference: 'Initial deposit', paymentDate: depositDate, createdAt: depositDate, userId: picked.userId }
-              })
-              localCache.cachePayment(deposit)
-            }
-          }
+          for (const pay of (data.payments || [])) localCache.cachePayment(pay)
           if (frameId) {
             await prisma.frame.updateMany({ where: { id: frameId, stock: { gt: 0 } }, data: { stock: { decrement: 1 } } })
           }
@@ -704,10 +697,10 @@ app.whenReady().then(() => {
           const data = await prisma.$transaction(async (tx: any) => {
             const updated = await tx.order.update({ where: { id: p.id }, data: upd })
             // A changed total must move the balance with it (total − Σ payments).
-            return totalChanged ? (await recalcServerOrderBalance(tx, p.id, { fromPayments: false })) || updated : updated
+            return totalChanged ? (await recalcServerOrderBalance(tx, p.id)) || updated : updated
           })
           localCache.cacheOrder(data)
-          localCache.recalcLocalOrderBalance(p.id, false)
+          localCache.recalcLocalOrderBalance(p.id, 0, { requirePayments: true })
           return data
         },
         'orders:delete': (p) => prisma.order.delete({ where: { id: p.id } }),
@@ -846,7 +839,7 @@ app.whenReady().then(() => {
             localCache.cacheOrder(updatedOrder)
             // Other offline payments for this order may still be queued — keep
             // the local balance in line with every local payment row.
-            localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+            localCache.recalcLocalOrderBalance(updatedOrder.id, 0, { requirePayments: true })
           }
           return data
         },
@@ -860,7 +853,7 @@ app.whenReady().then(() => {
           })
           if (updatedOrder) {
             localCache.cacheOrder(updatedOrder)
-            localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+            localCache.recalcLocalOrderBalance(updatedOrder.id, 0, { requirePayments: true })
           }
           return { id: p.id }
         },
@@ -1511,26 +1504,70 @@ function cleanLensPriceData(input: any): any {
 }
 
 // Server twin of localCache.recalcLocalOrderBalance: balanceDue is recomputed
-// as totalPrice − Σ payment rows on every payment add/delete (and total
-// change), inside the caller's transaction. Recomputing — instead of the old
-// increment/decrement — means a deleted payment really restores the balance,
-// and a replayed or duplicated sync step can't double-count.
+// as totalPrice − Σ payment rows (electron/balance.ts) on every payment
+// add/delete and total change, inside the caller's transaction, from a FRESH
+// read of the payments. An order with no payment rows is unpaid.
 // depositAmount keeps its existing meaning (the web/mobile apps use it as the
-// first deposit): it is only adjusted by depositDelta, never rewritten.
-async function recalcServerOrderBalance(tx: any, orderId: string, opts: { fromPayments?: boolean; depositDelta?: number } = {}): Promise<any> {
+// first deposit): it only moves by depositDelta, and is cleared when no
+// payment rows are left.
+async function recalcServerOrderBalance(tx: any, orderId: string, opts: { depositDelta?: number } = {}): Promise<any> {
   if (!orderId) return null
-  const fromPayments = opts.fromPayments ?? true
   const order = await tx.order.findUnique({ where: { id: orderId }, select: { totalPrice: true, depositAmount: true } })
   if (!order) return null
   const agg = await tx.payment.aggregate({ where: { orderId }, _sum: { amount: true }, _count: { _all: true } })
+  const count = agg?._count?._all || 0
   const r = computeOrderBalance({
     totalPrice: order.totalPrice, depositAmount: order.depositAmount,
-    paidSum: Number(agg?._sum?.amount || 0), paymentCount: agg?._count?._all || 0,
-    fromPayments, depositDelta: opts.depositDelta,
+    paidSum: Number(agg?._sum?.amount || 0), paymentCount: count,
+    depositDelta: opts.depositDelta,
   })
   const data: any = { balanceDue: r.balanceDue }
-  if (opts.depositDelta) data.depositAmount = r.depositAmount
+  if (opts.depositDelta || (count === 0 && Number(order.depositAmount || 0) !== 0)) data.depositAmount = r.depositAmount
   return tx.order.update({ where: { id: orderId }, data })
+}
+
+// New order id generated client-side, so the deposit payment (receipt
+// DEP-<orderId>) can be created in the SAME insert as the order. The order and
+// its deposit were two separate writes: a connection drop (or a sync timeout +
+// retry) between them left orders "paid" with no payment record.
+function newOrderId(): string {
+  return `c${Date.now().toString(36)}${crypto.randomBytes(8).toString('hex')}`
+}
+
+function attachDepositPayment(createData: any, deposit: { amount: number; paymentDate: Date | string; createdAt?: Date | string; userId?: string | null }) {
+  if (!(Number(deposit.amount) > 0)) return
+  if (!createData.id) createData.id = newOrderId()
+  createData.payments = {
+    create: [{
+      amount: Number(deposit.amount),
+      paymentMethod: 'cash',
+      receiptNumber: `DEP-${createData.id}`,
+      reference: 'Initial deposit',
+      paymentDate: new Date(deposit.paymentDate),
+      ...(deposit.createdAt ? { createdAt: new Date(deposit.createdAt) } : {}),
+      ...(deposit.userId ? { userId: deposit.userId } : {}),
+    }],
+  }
+}
+
+// Adopting an order that a previous sync attempt already created: if that
+// attempt died before writing the deposit, write it now (only when the order
+// has no payments at all — otherwise the deposit is already there or the
+// order has since been paid some other way).
+async function ensureAdoptedDeposit(orderId: string, p: any, userId: string): Promise<void> {
+  const amount = Number(p?.depositAmount || 0)
+  if (!orderId || !(amount > 0)) return
+  const updated = await prisma.$transaction(async (tx: any) => {
+    const count = await tx.payment.count({ where: { orderId } })
+    if (count > 0) return null
+    const when = p.createdAt ? new Date(p.createdAt) : new Date()
+    await tx.payment.create({ data: { orderId, amount, paymentMethod: 'cash', receiptNumber: `DEP-${orderId}`, reference: 'Initial deposit', paymentDate: when, createdAt: when, userId } })
+    return recalcServerOrderBalance(tx, orderId)
+  })
+  if (updated) {
+    console.log(`[Sync] Restored missing deposit (${amount}) on adopted order ${updated.orderNumber}`)
+    localCache.cacheOrder(updated)
+  }
 }
 
 // Ids of records with pending (unsynced) local changes for a user, so a
@@ -1548,32 +1585,41 @@ function pendingQueueState(userId: string): { skipIds: Set<string>; recalcOrderI
   return { skipIds, recalcOrderIds }
 }
 
-// Fix server orders whose stored balance drifted from their payment rows
-// (the old payment-delete bug). Only orders that HAVE payment rows are
-// touched (legacy orders without any keep their stored balance), and only
-// balanceDue is corrected — depositAmount keeps the web/mobile apps' meaning. Runs on the
-// data a hydrate already downloaded, so it costs no extra reads.
+// Fix server orders whose stored balance doesn't match their payment rows:
+//  • the old payment-delete bug (payment gone, balance never restored), and
+//  • orders whose deposit payment was never written (shown "Paid" with an
+//    empty payment history) — with no payment rows they are unpaid.
+// Candidates come from the rows a hydrate already downloaded; each one is
+// re-checked against a FRESH read inside a transaction before it's changed
+// (the parallel downloads aren't one snapshot), and orders touched in the
+// last 10 minutes are left alone so an in-flight create/sync can finish.
 async function reconcileServerBalances(orders: any[], payments: any[]): Promise<number> {
   const sums = new Map<string, number>()
   for (const p of payments) {
     if (!p.orderId) continue
     sums.set(p.orderId, (sums.get(p.orderId) || 0) + Number(p.amount || 0))
   }
+  const recentCutoff = Date.now() - 10 * 60_000
   let fixed = 0
   for (const o of orders) {
-    if (!sums.has(o.id)) continue
-    const paid = sums.get(o.id)!
+    const paid = sums.get(o.id) || 0
     const balance = Math.max(0, Number(o.totalPrice || 0) - paid)
     if (Math.abs(Number(o.balanceDue || 0) - balance) < 0.01) continue
+    if (new Date(o.updatedAt || 0).getTime() > recentCutoff) continue
     try {
-      await prisma.order.update({ where: { id: o.id }, data: { balanceDue: balance } })
-      o.balanceDue = balance
-      fixed++
+      const updated = await prisma.$transaction((tx: any) => recalcServerOrderBalance(tx, o.id))
+      if (updated) {
+        o.balanceDue = updated.balanceDue
+        o.depositAmount = updated.depositAmount
+        o.updatedAt = updated.updatedAt
+        fixed++
+        console.log(`[Reconcile] ${o.orderNumber}: balance → ${updated.balanceDue}`)
+      }
     } catch (e: any) {
       console.warn(`[Reconcile] Could not fix balance of ${o.orderNumber || o.id}:`, e?.message || e)
     }
   }
-  if (fixed > 0) console.log(`[Reconcile] Fixed ${fixed} order balance(s) that drifted from their payments`)
+  if (fixed > 0) console.log(`[Reconcile] Fixed ${fixed} order balance(s) that didn't match their payments`)
   return fixed
 }
 
@@ -2087,17 +2133,22 @@ function registerIpcHandlers() {
         if (data.vlLeftEyeLensType) localCache.cacheLensType(data.vlLeftEyeLensType)
         if (data.vpRightEyeLensType) localCache.cacheLensType(data.vpRightEyeLensType)
         if (data.vpLeftEyeLensType) localCache.cacheLensType(data.vpLeftEyeLensType)
-        // Self-heal: the stored balance must equal total − Σ payments (the
-        // old payment-delete bug left some orders "paid" with money missing).
-        if (Array.isArray(data.payments) && data.payments.length > 0) {
+        // Self-heal: the stored balance must equal total − Σ payments. Covers
+        // the old payment-delete bug and orders whose deposit payment was never
+        // written ("Paid" with an empty payment history → unpaid).
+        if (Array.isArray(data.payments)) {
           const paid = data.payments.reduce((s: number, p: any) => s + (Number(p.amount) || 0), 0)
           const balance = Math.max(0, Number(data.totalPrice || 0) - paid)
-          if (Math.abs(Number(data.balanceDue || 0) - balance) >= 0.01) {
+          const recent = Date.now() - new Date(data.updatedAt || 0).getTime() < 2 * 60_000
+          if (Math.abs(Number(data.balanceDue || 0) - balance) >= 0.01 && !recent) {
             try {
-              await prisma.order.update({ where: { id: data.id }, data: { balanceDue: balance } })
-              data.balanceDue = balance
-              localCache.cacheOrder(data)
-              console.log(`[Reconcile] Fixed balance of ${data.orderNumber} → ${balance}`)
+              const updated = await prisma.$transaction((tx: any) => recalcServerOrderBalance(tx, data.id))
+              if (updated) {
+                data.balanceDue = updated.balanceDue
+                data.depositAmount = updated.depositAmount
+                localCache.cacheOrder(data)
+                console.log(`[Reconcile] Fixed balance of ${data.orderNumber} → ${updated.balanceDue}`)
+              }
             } catch (e: any) { console.warn('[Reconcile] balance fix failed:', e?.message || e) }
           }
         }
@@ -2112,7 +2163,7 @@ function registerIpcHandlers() {
         if (!err._offlineFastPath) markDbUnreachable()
         const local = localCache.getLocalOrder(id)
         if (local && Array.isArray(local.payments) && local.payments.length > 0) {
-          const fixed = localCache.recalcLocalOrderBalance(id, true)
+          const fixed = localCache.recalcLocalOrderBalance(id, 0, { requirePayments: true })
           if (fixed) local.balanceDue = fixed.balanceDue
         }
         return { data: local }
@@ -2133,27 +2184,13 @@ function registerIpcHandlers() {
       // Server assigns the number atomically (shared sequence with offline orders).
       delete createData.orderNumber
 
+      delete createData.payments
+      // Order + deposit payment in ONE insert — never an order marked paid
+      // without its payment record.
+      attachDepositPayment(createData, { amount: Number(depositAmount) || 0, paymentDate: new Date(), userId: orderData.userId })
       const data = await createOrderSafe(createData, {
-        include: { customer: true, prescription: true, frame: true, lensType: true, vlRightEyeLensType: true, vlLeftEyeLensType: true, vpRightEyeLensType: true, vpLeftEyeLensType: true },
+        include: { customer: true, prescription: true, frame: true, lensType: true, payments: true, vlRightEyeLensType: true, vlLeftEyeLensType: true, vpRightEyeLensType: true, vpLeftEyeLensType: true },
       })
-
-      if (depositAmount && depositAmount > 0) {
-        const depositReceipt = `DEP-${data.id}`
-        const existingDeposit = await prisma.payment.findUnique({ where: { receiptNumber: depositReceipt }, select: { id: true } })
-        if (!existingDeposit) {
-          await prisma.payment.create({
-            data: {
-              orderId: data.id,
-              amount: depositAmount,
-              paymentMethod: 'cash',
-              receiptNumber: depositReceipt,
-              reference: 'Initial deposit',
-              paymentDate: new Date(),
-              userId: orderData.userId,
-            },
-          })
-        }
-      }
 
       if (frameId) {
         await prisma.frame.updateMany({
@@ -2162,9 +2199,10 @@ function registerIpcHandlers() {
         })
       }
 
-      // Cache for offline
+      // Cache for offline (with its deposit, so offline details show it)
       markDbReachable()
       localCache.cacheOrder(data)
+      for (const pay of (data.payments || [])) { try { localCache.cachePayment(pay) } catch {} }
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -2188,7 +2226,7 @@ function registerIpcHandlers() {
       const data = await prisma.$transaction(async (tx: any) => {
         const updated = await tx.order.update({ where: { id }, data: updates })
         // Balance follows the total: total − Σ payments.
-        return totalChanged ? (await recalcServerOrderBalance(tx, id, { fromPayments: false })) || updated : updated
+        return totalChanged ? (await recalcServerOrderBalance(tx, id)) || updated : updated
       })
       markDbReachable()
       localCache.cacheOrder(data)
@@ -2208,7 +2246,6 @@ function registerIpcHandlers() {
           }
           const merged = { ...existing, ...flat, updatedAt: new Date().toISOString() }
           localCache.cacheOrder(merged)
-          if (flat.totalPrice !== undefined) localCache.recalcLocalOrderBalance(id, false)
         }
         // Store flat updates for sync (strip Prisma relation syntax)
         const flatUpdates: any = { ...updates }
@@ -2784,7 +2821,7 @@ function registerIpcHandlers() {
       localCache.deleteLocalPayment(id)
       if (updatedOrder) {
         localCache.cacheOrder(updatedOrder)
-        localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+        localCache.recalcLocalOrderBalance(updatedOrder.id, 0, { requirePayments: true })
       }
       return { success: true }
     } catch (err: any) {
@@ -2793,7 +2830,7 @@ function registerIpcHandlers() {
         const row = localCache.getLocalPayment(id)
         localCache.deleteLocalPayment(id)
         if (row?.orderId) {
-          localCache.recalcLocalOrderBalance(row.orderId, true, -(Number(row.amount) || 0))
+          localCache.recalcLocalOrderBalance(row.orderId, -(Number(row.amount) || 0))
           // Deleting the initial deposit of an order that only exists offline:
           // the queued order create must not re-create that deposit on sync.
           if (row.reference === 'Initial deposit' && typeof row.orderId === 'string' && row.orderId.startsWith('local_')) {

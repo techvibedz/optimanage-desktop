@@ -423,25 +423,21 @@ export function deleteLocalUser(id: string) {
 }
 
 // ─── Order balance — single source of truth ────────────────────────────────
-// An order's paid amount is the sum of its payment rows; balanceDue is the
-// stored copy the Orders table reads. It used to drift: deleting a payment
-// never restored the balance, so the table said "Paid" while the order details
-// (which sums the payments) said "Unpaid". Every write that touches an order's
-// payments or total now recomputes balanceDue from the rows.
-//  • fromPayments=true  → after a payment was added/removed: payments are the truth,
-//    even when none are left (balance goes back to the full total).
-//  • fromPayments=false → after a total change: legacy orders that never had
-//    payment rows keep their stored depositAmount as the paid amount.
-// depositAmount keeps its meaning and is only adjusted by depositDelta.
-export function recalcLocalOrderBalance(orderId: string, fromPayments = true, depositDelta = 0): any {
+// balanceDue = totalPrice − Σ payment rows (see electron/balance.ts), recomputed
+// on every local payment add/delete. depositAmount only moves by depositDelta.
+// requirePayments: skip orders with no local payment rows — used where the
+// local cache may simply not have downloaded that order's payments yet, so an
+// empty list must not be read as "nothing was paid".
+export function recalcLocalOrderBalance(orderId: string, depositDelta = 0, opts: { requirePayments?: boolean } = {}): any {
   if (!orderId) return null
   const d = getDb()
   const o = d.prepare('SELECT id, totalPrice, depositAmount FROM orders WHERE id=?').get(orderId) as any
   if (!o) return null
   const agg = d.prepare('SELECT COUNT(*) as c, COALESCE(SUM(amount),0) as s FROM payments WHERE orderId=?').get(orderId) as any
+  if (opts.requirePayments && !(agg?.c > 0)) return null
   const { paid, balanceDue, depositAmount } = computeOrderBalance({
     totalPrice: o.totalPrice, depositAmount: o.depositAmount,
-    paidSum: Number(agg?.s || 0), paymentCount: agg?.c || 0, fromPayments, depositDelta,
+    paidSum: Number(agg?.s || 0), paymentCount: agg?.c || 0, depositDelta,
   })
   d.prepare('UPDATE orders SET depositAmount=?, balanceDue=?, updatedAt=? WHERE id=?')
     .run(depositAmount, balanceDue, new Date().toISOString(), orderId)
@@ -695,7 +691,7 @@ export async function hydrateCache(prisma: any, userId: string, opts: HydrateOpt
     // Orders with pending offline payment changes: the server row doesn't
     // know about them yet, so recompute from the local payment rows.
     if (opts.recalcOrderIds?.size) {
-      d.transaction(() => { for (const oid of opts.recalcOrderIds!) recalcLocalOrderBalance(oid, true) })()
+      d.transaction(() => { for (const oid of opts.recalcOrderIds!) recalcLocalOrderBalance(oid) })()
     }
 
     console.log(`[LocalCache] Hydrated: ${customers.length} customers, ${orders.length} orders, ${payments.length} payments, ${prescriptions.length} prescriptions, ${frames.length} frames, ${lensTypes.length} lensTypes, ${contactLenses.length} contactLenses, ${lensPrices?.length ?? 0} lensPrices`)
@@ -1025,7 +1021,7 @@ export function createLocalPayment(data: any): any {
   d.transaction(() => {
     cachePayment(row)
     // Order balance = total − Σ payments (same rule as online and sync).
-    if (data.orderId) recalcLocalOrderBalance(data.orderId, true, Number(data.amount) || 0)
+    if (data.orderId) recalcLocalOrderBalance(data.orderId, Number(data.amount) || 0)
   })()
   return row
 }
