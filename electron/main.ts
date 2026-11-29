@@ -12,6 +12,7 @@ import { initMonitoring, captureException, closeMonitoring, getIpcTimings } from
 import * as localCache from './localCache'
 import * as syncManager from './syncManager'
 import { effectiveOrderCogs, orderNetProfit } from './profit'
+import { computeOrderBalance } from './balance'
 
 // ─── Prisma: redirect requires to extraResources in production ───────────────
 if (app.isPackaged) {
@@ -508,7 +509,8 @@ app.whenReady().then(() => {
             }
           }
 
-          const fields: any = pickFields(p, CUSTOMER_FIELDS)
+          const fields: any = cleanCustomerData(p)
+          if (fields.dateOfBirth === null) delete fields.dateOfBirth
           fields.userId = resolvedUserId
           // Preserve the original offline creation date — otherwise Prisma's
           // @default(now()) stamps the sync day instead of the creation day.
@@ -546,7 +548,11 @@ app.whenReady().then(() => {
           }
           return data
         },
-        'customers:update': (p) => prisma.customer.update({ where: { id: p.id }, data: pickFields(p.updates, CUSTOMER_FIELDS) }),
+        'customers:update': async (p) => {
+          const data = await prisma.customer.update({ where: { id: p.id }, data: cleanCustomerData(p.updates) })
+          localCache.cacheCustomer(data)
+          return data
+        },
         'customers:delete': (p) => prisma.customer.delete({ where: { id: p.id } }),
         'orders:create': async (p) => {
           // Idempotency: if this offline order was already synced in a prior cycle
@@ -684,8 +690,9 @@ app.whenReady().then(() => {
           }
           return data
         },
-        'orders:update': (p) => {
+        'orders:update': async (p) => {
           const upd: any = pickFields(p.updates, ORDER_FIELDS)
+          const totalChanged = upd.totalPrice !== undefined
           // Convert flat relation IDs back to Prisma connect syntax
           for (const rel of ['vlRightEyeLensType', 'vlLeftEyeLensType', 'vpRightEyeLensType', 'vpLeftEyeLensType', 'frame', 'lensType']) {
             const idKey = `${rel}Id`
@@ -694,7 +701,14 @@ app.whenReady().then(() => {
               delete upd[idKey]
             }
           }
-          return prisma.order.update({ where: { id: p.id }, data: upd })
+          const data = await prisma.$transaction(async (tx: any) => {
+            const updated = await tx.order.update({ where: { id: p.id }, data: upd })
+            // A changed total must move the balance with it (total − Σ payments).
+            return totalChanged ? (await recalcServerOrderBalance(tx, p.id, { fromPayments: false })) || updated : updated
+          })
+          localCache.cacheOrder(data)
+          localCache.recalcLocalOrderBalance(p.id, false)
+          return data
         },
         'orders:delete': (p) => prisma.order.delete({ where: { id: p.id } }),
         'prescriptions:create': async (p) => {
@@ -821,22 +835,35 @@ app.whenReady().then(() => {
           let updatedOrder: any = null
           const data = await prisma.$transaction(async (tx: any) => {
             const created = await tx.payment.create({ data: picked })
-            if (picked.orderId) {
-              const order = await tx.order.findUnique({ where: { id: picked.orderId }, select: { balanceDue: true, depositAmount: true } })
-              if (order) {
-                updatedOrder = await tx.order.update({ where: { id: picked.orderId }, data: { balanceDue: Math.max(0, (order.balanceDue || 0) - picked.amount), depositAmount: (order.depositAmount || 0) + picked.amount } })
-              }
-            }
+            if (picked.orderId) updatedOrder = await recalcServerOrderBalance(tx, picked.orderId, { depositDelta: Number(picked.amount) || 0 })
             return created
           })
           // Keep the local cache consistent without a full re-hydrate: the
           // payment row AND the order's new balance.
           localCache.cachePayment(data)
-          if (updatedOrder) localCache.cacheOrder(updatedOrder)
           if (p.localId) localCache.deleteLocalPayment(p.localId)
+          if (updatedOrder) {
+            localCache.cacheOrder(updatedOrder)
+            // Other offline payments for this order may still be queued — keep
+            // the local balance in line with every local payment row.
+            localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+          }
           return data
         },
-        'payments:delete': (p) => prisma.payment.delete({ where: { id: p.id } }),
+        'payments:delete': async (p) => {
+          let updatedOrder: any = null
+          await prisma.$transaction(async (tx: any) => {
+            const existing = await tx.payment.findUnique({ where: { id: p.id }, select: { orderId: true, amount: true } })
+            if (!existing) return // already gone (deleted elsewhere) — nothing to undo
+            await tx.payment.delete({ where: { id: p.id } })
+            if (existing.orderId) updatedOrder = await recalcServerOrderBalance(tx, existing.orderId, { depositDelta: -(Number(existing.amount) || 0) })
+          })
+          if (updatedOrder) {
+            localCache.cacheOrder(updatedOrder)
+            localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+          }
+          return { id: p.id }
+        },
         'expenses:create': async (p) => {
           if (currentUser && p.userId !== currentUser.id) {
             console.warn(`[Sync] Fixing userId in queued expense: ${p.userId} → ${currentUser.id}`)
@@ -863,13 +890,74 @@ app.whenReady().then(() => {
           localCache.cacheExpense(data)
           return data
         },
-        'expenses:update': (p) => {
+        'expenses:update': async (p) => {
           const updates: any = pickFields(p.updates, EXPENSE_FIELDS)
           if (updates.date && typeof updates.date === 'string') updates.date = new Date(updates.date)
-          return prisma.expense.update({ where: { id: p.id }, data: updates })
+          const data = await prisma.expense.update({ where: { id: p.id }, data: updates })
+          localCache.cacheExpense(data)
+          return data
         },
         'expenses:delete': (p) => prisma.expense.delete({ where: { id: p.id } }),
         'settings:update': (p) => prisma.setting.update({ where: { userId: p.userId }, data: p.updates }),
+        // ── Users (admin edits made offline) ──
+        'users:create': async (p) => {
+          const existing = await prisma.user.findUnique({ where: { email: p.email } })
+          if (existing) console.log(`[Sync] User ${p.email} already on server (${existing.id}), adopting`)
+          const data = existing || await prisma.user.create({ data: { email: p.email, name: p.name, password: p.password, role: p.role || 'ASSISTANT' } })
+          if (p.localId) {
+            localCache.cacheLocalIdMapping(p.localId, data.id, 'user')
+            localCache.deleteLocalUser(p.localId)
+          }
+          localCache.cacheUser(data)
+          return { id: data.id }
+        },
+        'users:update': async (p) => {
+          const data = await prisma.user.update({ where: { id: p.id }, data: pickFields(p.updates, USER_UPDATE_FIELDS) })
+          localCache.cacheUser(data)
+          return { id: data.id }
+        },
+        'users:delete': async (p) => {
+          await prisma.user.deleteMany({ where: { id: p.id } })
+          return { id: p.id }
+        },
+        // ── Lens price list ──
+        'lensPrices:create': async (p) => {
+          if (p.localId) {
+            const alreadySynced = localCache.getLocalIdMapping(p.localId)
+            if (alreadySynced) {
+              localCache.deleteLocalLensPrice(p.localId)
+              return { id: alreadySynced }
+            }
+          }
+          const fields: any = cleanLensPriceData(p)
+          fields.userId = runUserId || fields.userId
+          if (p.createdAt) fields.createdAt = new Date(p.createdAt)
+          // Lost-response retry: same user + type + power + ms-precision creation time.
+          if (p.createdAt) {
+            const twin = await prisma.lensPrice.findFirst({ where: { userId: fields.userId, lensType: fields.lensType, power: fields.power, createdAt: new Date(p.createdAt) } })
+            if (twin) {
+              localCache.cacheLensPrice(twin)
+              if (p.localId) { localCache.cacheLocalIdMapping(p.localId, twin.id, 'lensPrice'); localCache.deleteLocalLensPrice(p.localId) }
+              return twin
+            }
+          }
+          const data = await prisma.lensPrice.create({ data: fields })
+          localCache.cacheLensPrice(data)
+          if (p.localId) {
+            localCache.cacheLocalIdMapping(p.localId, data.id, 'lensPrice')
+            localCache.deleteLocalLensPrice(p.localId)
+          }
+          return data
+        },
+        'lensPrices:update': async (p) => {
+          const data = await prisma.lensPrice.update({ where: { id: p.id }, data: cleanLensPriceData(p.updates) })
+          localCache.cacheLensPrice(data)
+          return data
+        },
+        'lensPrices:delete': async (p) => {
+          await prisma.lensPrice.deleteMany({ where: { id: p.id } })
+          return { id: p.id }
+        },
       }
       // Heal links that the old buggy sync lost: re-establish local_→server order
       // mappings so orphaned offline payments can resolve their order. Conservative
@@ -1195,6 +1283,7 @@ const HYDRATE_MIN_INTERVAL_MS = 5 * 60_000
 const HYDRATE_TIMEOUT_MS = 120_000
 let lastHydrateAt = 0
 let hydrateInProgress = false
+const balancesReconciledFor = new Set<string>()
 let dbReachable = true
 let lastDbFailAt = 0
 
@@ -1279,7 +1368,19 @@ async function hydrateCurrentUserCache(reason: string, force = false): Promise<b
     console.log(`[LocalCache] Hydrating cache (${reason}) for user ${currentUser.id}`)
     // Bounded so a connection that dies mid-download can't leave
     // hydrateInProgress stuck (which blocked every later hydrate).
-    await syncManager.withTimeout(localCache.hydrateCache(prisma, currentUser.id), HYDRATE_TIMEOUT_MS, 'hydrateCache')
+    const uid = currentUser.id
+    const { skipIds, recalcOrderIds } = pendingQueueState(uid)
+    await syncManager.withTimeout(localCache.hydrateCache(prisma, uid, {
+      skipIds,
+      recalcOrderIds,
+      // Heal drifted server balances once per session per user (cheap: uses
+      // the rows the hydrate already downloaded).
+      beforeWrite: async (orders, payments) => {
+        if (balancesReconciledFor.has(uid)) return
+        await reconcileServerBalances(orders, payments)
+        balancesReconciledFor.add(uid)
+      },
+    }), HYDRATE_TIMEOUT_MS, 'hydrateCache')
     lastHydrateAt = Date.now()
     mainWindow?.webContents.send('sync:status', {
       pendingItems: currentUser?.id ? syncManager.getQueueLengthForUser(currentUser.id) : syncManager.getQueueLength(),
@@ -1329,6 +1430,15 @@ async function repairSessionUserId(): Promise<boolean> {
 // Throw if the logged-in user is not an admin. Account management (create/edit/
 // delete users) is the one privilege boundary enforced in the main process —
 // the renderer's role-based hiding is cosmetic and bypassable from devtools.
+// After a user account is edited: if it's the logged-in account, refresh the
+// session (sidebar name, offline login) and tell the renderer.
+function applySelfUpdate(id: string, data: any) {
+  if (!currentUser || currentUser.id !== id || !data) return
+  currentUser = { ...currentUser, name: data.name ?? currentUser.name, email: data.email ?? currentUser.email, role: data.role ?? currentUser.role }
+  saveSession(currentUser)
+  mainWindow?.webContents.send('auth:user-updated', currentUser)
+}
+
 function assertAdmin(): void {
   if (currentUser?.role !== 'ADMIN') {
     const err: any = new Error('Not authorized — administrator role required')
@@ -1361,6 +1471,111 @@ const PRESCRIPTION_FIELDS = ['customerId', 'examinationDate', 'doctorName', 'doc
 const ORDER_FIELDS = ['orderNumber', 'customerId', 'prescriptionId', 'frameId', 'lensTypeId', 'vlRightEyeLensTypeId', 'vlLeftEyeLensTypeId', 'vpRightEyeLensTypeId', 'vpLeftEyeLensTypeId', 'framePrice', 'vlRightEyeLensPrice', 'vlLeftEyeLensPrice', 'vpRightEyeLensPrice', 'vpLeftEyeLensPrice', 'basePrice', 'addonsPrice', 'totalPrice', 'orderCost', 'contactLensItems', 'depositAmount', 'balanceDue', 'status', 'expectedCompletionDate', 'actualCompletionDate', 'customerNotes', 'technicalNotes', 'userId', 'vlLeftEyeLensQuantity', 'vlRightEyeLensQuantity', 'vpLeftEyeLensQuantity', 'vpRightEyeLensQuantity'] as const
 const PAYMENT_FIELDS = ['orderId', 'amount', 'paymentMethod', 'paymentDate', 'receiptNumber', 'reference', 'description', 'type', 'userId'] as const
 const EXPENSE_FIELDS = ['description', 'amount', 'category', 'date', 'notes', 'userId'] as const
+const LENS_PRICE_FIELDS = ['lensType', 'power', 'price', 'notes', 'sortOrder', 'userId'] as const
+const USER_UPDATE_FIELDS = ['name', 'email', 'role', 'password'] as const
+
+// Normalise customer create/update data the same way for the online write, the
+// offline cache and the queued sync replay. Offline edits used to be queued
+// raw: an empty email ('') or a date-only dateOfBirth ('1990-05-01') made the
+// replayed prisma.customer.update throw a validation error on every attempt,
+// so after 20 retries the edit (e.g. a renamed customer) was silently dropped.
+function cleanCustomerData(input: any): any {
+  const clean: any = pickFields(input, CUSTOMER_FIELDS)
+  for (const key of ['email', 'phone', 'address', 'notes', 'insuranceProvider', 'insurancePolicyNumber', 'insuranceCoverageDetails']) {
+    if (clean[key] === '') clean[key] = null
+  }
+  if (typeof clean.firstName === 'string') clean.firstName = clean.firstName.trim()
+  if (typeof clean.lastName === 'string') clean.lastName = clean.lastName.trim()
+  if ('dateOfBirth' in clean) {
+    const v = clean.dateOfBirth
+    if (v === '' || v === undefined || v === 'null') delete clean.dateOfBirth
+    else if (v === null) clean.dateOfBirth = null
+    else {
+      const dt = v instanceof Date ? v : new Date(v)
+      if (Number.isNaN(dt.getTime())) delete clean.dateOfBirth
+      else clean.dateOfBirth = dt
+    }
+  }
+  return clean
+}
+
+// Same normalisation for lens price rows.
+function cleanLensPriceData(input: any): any {
+  const clean: any = pickFields(input, LENS_PRICE_FIELDS)
+  if (typeof clean.lensType === 'string') clean.lensType = clean.lensType.trim()
+  if (typeof clean.power === 'string') clean.power = clean.power.trim()
+  if (clean.price !== undefined) clean.price = Number(clean.price) || 0
+  if (clean.sortOrder !== undefined) clean.sortOrder = Math.trunc(Number(clean.sortOrder) || 0)
+  if (clean.notes === '') clean.notes = null
+  return clean
+}
+
+// Server twin of localCache.recalcLocalOrderBalance: balanceDue is recomputed
+// as totalPrice − Σ payment rows on every payment add/delete (and total
+// change), inside the caller's transaction. Recomputing — instead of the old
+// increment/decrement — means a deleted payment really restores the balance,
+// and a replayed or duplicated sync step can't double-count.
+// depositAmount keeps its existing meaning (the web/mobile apps use it as the
+// first deposit): it is only adjusted by depositDelta, never rewritten.
+async function recalcServerOrderBalance(tx: any, orderId: string, opts: { fromPayments?: boolean; depositDelta?: number } = {}): Promise<any> {
+  if (!orderId) return null
+  const fromPayments = opts.fromPayments ?? true
+  const order = await tx.order.findUnique({ where: { id: orderId }, select: { totalPrice: true, depositAmount: true } })
+  if (!order) return null
+  const agg = await tx.payment.aggregate({ where: { orderId }, _sum: { amount: true }, _count: { _all: true } })
+  const r = computeOrderBalance({
+    totalPrice: order.totalPrice, depositAmount: order.depositAmount,
+    paidSum: Number(agg?._sum?.amount || 0), paymentCount: agg?._count?._all || 0,
+    fromPayments, depositDelta: opts.depositDelta,
+  })
+  const data: any = { balanceDue: r.balanceDue }
+  if (opts.depositDelta) data.depositAmount = r.depositAmount
+  return tx.order.update({ where: { id: orderId }, data })
+}
+
+// Ids of records with pending (unsynced) local changes for a user, so a
+// background hydrate doesn't overwrite them with the older server copy, plus
+// the orders whose balance depends on a pending payment change.
+function pendingQueueState(userId: string): { skipIds: Set<string>; recalcOrderIds: Set<string> } {
+  const skipIds = new Set<string>()
+  const recalcOrderIds = new Set<string>()
+  for (const it of syncManager.getQueue()) {
+    if (it.userId && it.userId !== userId) continue
+    if (it.id) skipIds.add(it.id)
+    if (it.payload?.id) skipIds.add(it.payload.id)
+    if (it.action.startsWith('payments:') && typeof it.payload?.orderId === 'string') recalcOrderIds.add(it.payload.orderId)
+  }
+  return { skipIds, recalcOrderIds }
+}
+
+// Fix server orders whose stored balance drifted from their payment rows
+// (the old payment-delete bug). Only orders that HAVE payment rows are
+// touched (legacy orders without any keep their stored balance), and only
+// balanceDue is corrected — depositAmount keeps the web/mobile apps' meaning. Runs on the
+// data a hydrate already downloaded, so it costs no extra reads.
+async function reconcileServerBalances(orders: any[], payments: any[]): Promise<number> {
+  const sums = new Map<string, number>()
+  for (const p of payments) {
+    if (!p.orderId) continue
+    sums.set(p.orderId, (sums.get(p.orderId) || 0) + Number(p.amount || 0))
+  }
+  let fixed = 0
+  for (const o of orders) {
+    if (!sums.has(o.id)) continue
+    const paid = sums.get(o.id)!
+    const balance = Math.max(0, Number(o.totalPrice || 0) - paid)
+    if (Math.abs(Number(o.balanceDue || 0) - balance) < 0.01) continue
+    try {
+      await prisma.order.update({ where: { id: o.id }, data: { balanceDue: balance } })
+      o.balanceDue = balance
+      fixed++
+    } catch (e: any) {
+      console.warn(`[Reconcile] Could not fix balance of ${o.orderNumber || o.id}:`, e?.message || e)
+    }
+  }
+  if (fixed > 0) console.log(`[Reconcile] Fixed ${fixed} order balance(s) that drifted from their payments`)
+  return fixed
+}
 
 // ─── Order numbering ───────────────────────────────────────────────────────────
 function parseOrderNum(orderNumber?: string | null): number {
@@ -1577,6 +1792,10 @@ function queueUnsyncedLocalRecords(userId: string) {
     queueRows('expenses:create', d.prepare(`SELECT * FROM expenses WHERE id LIKE 'local_%' AND userId=?`).all(userId) as any[])
   } catch { /* table might not exist */ }
 
+  try {
+    queueRows('lensPrices:create', d.prepare(`SELECT * FROM lensPrices WHERE id LIKE 'local_%' AND userId=?`).all(userId) as any[])
+  } catch { /* table might not exist */ }
+
   if (total > 0) console.log(`[Sync] Re-queued ${total} unsynced local_ records after fresh login`)
 }
 
@@ -1652,7 +1871,12 @@ function registerIpcHandlers() {
         ...(params.limit ? { take: params.limit } : {}),
       }), 5_000, 'customers:list')
       markDbReachable()
-      try { for (const c of data) localCache.cacheCustomer(c) } catch {}
+      // Partial select → partial upsert, so the cached address/notes/birth date
+      // aren't wiped; skip customers with pending offline edits.
+      try {
+        const pending = pendingQueueState(params.userId).skipIds
+        localCache.getDb().transaction(() => { for (const c of data) if (!pending.has(c.id)) localCache.cacheCustomerPartial(c) })()
+      } catch {}
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -1683,7 +1907,9 @@ function registerIpcHandlers() {
   ipcMain.handle('customers:create', async (_e, customer: any) => {
     try {
       requireDb()
-      const data = await prisma.customer.create({ data: pickFields(customer, CUSTOMER_FIELDS) as any })
+      const fields: any = cleanCustomerData(customer)
+      if (fields.dateOfBirth === null) delete fields.dateOfBirth
+      const data = await prisma.customer.create({ data: fields })
       markDbReachable()
       localCache.cacheCustomer(data)
       return { data }
@@ -1701,30 +1927,33 @@ function registerIpcHandlers() {
 
   ipcMain.handle('customers:update', async (_e, id: string, updates: any) => {
     try {
+      // Not synced yet → only the local copy and its queued create exist.
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
       requireDb()
-      const clean: any = pickFields(updates, CUSTOMER_FIELDS)
-      for (const key of ['email', 'phone', 'address', 'notes', 'insuranceProvider', 'insurancePolicyNumber', 'insuranceCoverageDetails']) {
-        if (clean[key] === '') clean[key] = null
-      }
-      if (clean.dateOfBirth === '' || clean.dateOfBirth === undefined) {
-        delete clean.dateOfBirth
-      } else if (typeof clean.dateOfBirth === 'string') {
-        clean.dateOfBirth = new Date(clean.dateOfBirth)
-      }
-      const data = await prisma.customer.update({ where: { id }, data: clean })
+      const data = await prisma.customer.update({ where: { id }, data: cleanCustomerData(updates) })
       markDbReachable()
       localCache.cacheCustomer(data)
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
         if (!err._offlineFastPath) markDbUnreachable()
-        // Apply update to local cache
+        // Same normalisation as online, so the queued replay can't be rejected
+        // by Prisma (that used to drop offline renames after 20 retries).
+        const clean = cleanCustomerData(updates)
         const existing = localCache.getLocalCustomer(id)
         if (existing) {
-          const merged = { ...existing, ...updates, updatedAt: new Date().toISOString() }
+          const merged = { ...existing, ...clean, updatedAt: new Date().toISOString() }
           localCache.cacheCustomer(merged)
         }
-        syncManager.addToQueue('customers:update', { id, updates }, id, currentUser?.id)
+        const queued = { ...clean, ...(clean.dateOfBirth instanceof Date ? { dateOfBirth: clean.dateOfBirth.toISOString() } : {}) }
+        if (id.startsWith('local_') && syncManager.updateCreatePayload(id, queued)) {
+          console.log(`[Offline] Merged customer edits into pending create for ${id}`)
+        } else {
+          // Merge with an already-queued update so an earlier offline edit of
+          // another field isn't lost when this one replaces the payload.
+          const prev = syncManager.getQueue().find(i => i.action === 'customers:update' && i.id === id)
+          syncManager.addToQueue('customers:update', { id, updates: { ...(prev?.payload?.updates || {}), ...queued } }, id, currentUser?.id)
+        }
         return { data: localCache.getLocalCustomer(id) }
       }
       return { error: err.message }
@@ -1733,6 +1962,8 @@ function registerIpcHandlers() {
 
   ipcMain.handle('customers:delete', async (_e, id: string) => {
     try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
+      requireDb()
       await prisma.customer.delete({ where: { id } })
       localCache.deleteLocalCustomer(id)
       return { success: true }
@@ -1808,7 +2039,9 @@ function registerIpcHandlers() {
       // Cache returned data so offline copy stays fresh. Orders only: the
       // customer here is a partial select without userId, so caching it threw
       // (NOT NULL) and aborted the loop after the FIRST order of every page.
+      const pendingIds = pendingQueueState(userId).skipIds
       for (const o of orders) {
+        if (pendingIds.has(o.id)) continue // pending offline edit wins until it syncs
         try { localCache.cacheOrder(o) } catch {}
       }
       markDbReachable()
@@ -1854,6 +2087,20 @@ function registerIpcHandlers() {
         if (data.vlLeftEyeLensType) localCache.cacheLensType(data.vlLeftEyeLensType)
         if (data.vpRightEyeLensType) localCache.cacheLensType(data.vpRightEyeLensType)
         if (data.vpLeftEyeLensType) localCache.cacheLensType(data.vpLeftEyeLensType)
+        // Self-heal: the stored balance must equal total − Σ payments (the
+        // old payment-delete bug left some orders "paid" with money missing).
+        if (Array.isArray(data.payments) && data.payments.length > 0) {
+          const paid = data.payments.reduce((s: number, p: any) => s + (Number(p.amount) || 0), 0)
+          const balance = Math.max(0, Number(data.totalPrice || 0) - paid)
+          if (Math.abs(Number(data.balanceDue || 0) - balance) >= 0.01) {
+            try {
+              await prisma.order.update({ where: { id: data.id }, data: { balanceDue: balance } })
+              data.balanceDue = balance
+              localCache.cacheOrder(data)
+              console.log(`[Reconcile] Fixed balance of ${data.orderNumber} → ${balance}`)
+            } catch (e: any) { console.warn('[Reconcile] balance fix failed:', e?.message || e) }
+          }
+        }
         // Attach cost of goods + net profit for this order (snapshot when
         // present, lens-estimate for legacy orders).
         ;(data as any)._cogs = Math.round(effectiveOrderCogs(data))
@@ -1863,7 +2110,12 @@ function registerIpcHandlers() {
     } catch (err: any) {
       if (isNetworkError(err)) {
         if (!err._offlineFastPath) markDbUnreachable()
-        return { data: localCache.getLocalOrder(id) }
+        const local = localCache.getLocalOrder(id)
+        if (local && Array.isArray(local.payments) && local.payments.length > 0) {
+          const fixed = localCache.recalcLocalOrderBalance(id, true)
+          if (fixed) local.balanceDue = fixed.balanceDue
+        }
+        return { data: local }
       }
       return { error: err.message }
     }
@@ -1930,8 +2182,14 @@ function registerIpcHandlers() {
 
   ipcMain.handle('orders:update', async (_e, id: string, updates: any) => {
     try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
       requireDb()
-      const data = await prisma.order.update({ where: { id }, data: updates })
+      const totalChanged = updates?.totalPrice !== undefined
+      const data = await prisma.$transaction(async (tx: any) => {
+        const updated = await tx.order.update({ where: { id }, data: updates })
+        // Balance follows the total: total − Σ payments.
+        return totalChanged ? (await recalcServerOrderBalance(tx, id, { fromPayments: false })) || updated : updated
+      })
       markDbReachable()
       localCache.cacheOrder(data)
       return { data }
@@ -1950,6 +2208,7 @@ function registerIpcHandlers() {
           }
           const merged = { ...existing, ...flat, updatedAt: new Date().toISOString() }
           localCache.cacheOrder(merged)
+          if (flat.totalPrice !== undefined) localCache.recalcLocalOrderBalance(id, false)
         }
         // Store flat updates for sync (strip Prisma relation syntax)
         const flatUpdates: any = { ...updates }
@@ -1962,7 +2221,10 @@ function registerIpcHandlers() {
         if (id.startsWith('local_') && syncManager.updateCreatePayload(id, flatUpdates)) {
           console.log(`[Offline] Merged order edits into pending create for ${id}`)
         } else {
-          syncManager.addToQueue('orders:update', { id, updates: flatUpdates }, id, currentUser?.id)
+          // Merge with an already-queued update (status change + price edit
+          // made offline must both survive — the queue keeps one per order).
+          const prev = syncManager.getQueue().find(i => i.action === 'orders:update' && i.id === id)
+          syncManager.addToQueue('orders:update', { id, updates: { ...(prev?.payload?.updates || {}), ...flatUpdates } }, id, currentUser?.id)
         }
         return { data: localCache.getLocalOrder(id) }
       }
@@ -2469,30 +2731,30 @@ function registerIpcHandlers() {
       if (!payment.receiptNumber) {
         payment.receiptNumber = `RCT-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
       }
+      // A payment on an order that only exists offline must go through the
+      // queue (its order isn't on the server yet).
+      if (typeof payment.orderId === 'string' && payment.orderId.startsWith('local_')) {
+        throw Object.assign(new Error('local order'), { _offlineFastPath: true })
+      }
+      const picked: any = pickFields(payment, PAYMENT_FIELDS)
+      picked.amount = Number(picked.amount) || 0
+      let updatedOrder: any = null
       const data = await prisma.$transaction(async (tx: any) => {
-        const created = await tx.payment.create({ data: payment })
-        if (payment.orderId) {
-          const order = await tx.order.findUnique({ where: { id: payment.orderId }, select: { balanceDue: true, depositAmount: true } })
-          if (order) {
-            await tx.order.update({
-              where: { id: payment.orderId },
-              data: {
-                balanceDue: Math.max(0, (order.balanceDue || 0) - payment.amount),
-                depositAmount: (order.depositAmount || 0) + payment.amount,
-              },
-            })
-          }
-        }
+        const created = await tx.payment.create({ data: picked })
+        if (picked.orderId) updatedOrder = await recalcServerOrderBalance(tx, picked.orderId, { depositDelta: picked.amount })
         return created
       })
       markDbReachable()
 
       localCache.cachePayment(data)
+      // Keep the offline copy of the order in step — the Orders table reads it
+      // whenever the app is (or drops) offline.
+      if (updatedOrder) localCache.cacheOrder(updatedOrder)
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
         if (!err._offlineFastPath) markDbUnreachable()
-        const safePayment = { ...payment, userId: payment.userId || currentUser?.id }
+        const safePayment = { ...pickFields(payment, PAYMENT_FIELDS), amount: Number(payment.amount) || 0, userId: payment.userId || currentUser?.id }
         const data = localCache.createLocalPayment(safePayment)
         // Carry the stable receiptNumber minted at creation into the queue so the
         // sync handler can use it as an idempotency key — a retried payment is
@@ -2506,15 +2768,41 @@ function registerIpcHandlers() {
 
   ipcMain.handle('payments:delete', async (_e, id: string) => {
     try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
       requireDb()
-      await prisma.payment.delete({ where: { id } })
+      // Delete the payment AND give the money back to the order's balance in
+      // one transaction. The old handler only deleted the row, leaving the
+      // order "paid" in the Orders table while its details said "unpaid".
+      let updatedOrder: any = null
+      await prisma.$transaction(async (tx: any) => {
+        const existing = await tx.payment.findUnique({ where: { id }, select: { orderId: true, amount: true } })
+        if (!existing) return
+        await tx.payment.delete({ where: { id } })
+        if (existing.orderId) updatedOrder = await recalcServerOrderBalance(tx, existing.orderId, { depositDelta: -(Number(existing.amount) || 0) })
+      })
+      markDbReachable()
       localCache.deleteLocalPayment(id)
+      if (updatedOrder) {
+        localCache.cacheOrder(updatedOrder)
+        localCache.recalcLocalOrderBalance(updatedOrder.id, true)
+      }
       return { success: true }
     } catch (err: any) {
       if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        const row = localCache.getLocalPayment(id)
         localCache.deleteLocalPayment(id)
-        if (id.startsWith('local_')) syncManager.removeFromQueue(id)
-        else syncManager.addToQueue('payments:delete', { id }, id, currentUser?.id)
+        if (row?.orderId) {
+          localCache.recalcLocalOrderBalance(row.orderId, true, -(Number(row.amount) || 0))
+          // Deleting the initial deposit of an order that only exists offline:
+          // the queued order create must not re-create that deposit on sync.
+          if (row.reference === 'Initial deposit' && typeof row.orderId === 'string' && row.orderId.startsWith('local_')) {
+            const o = localCache.getLocalOrder(row.orderId)
+            syncManager.updateCreatePayload(row.orderId, { depositAmount: 0, balanceDue: o?.balanceDue ?? undefined })
+          }
+        }
+        if (id.startsWith('local_')) syncManager.discardItem(id, 'payments:create')
+        else syncManager.addToQueue('payments:delete', { id, orderId: row?.orderId || null }, id, currentUser?.id)
         return { success: true }
       }
       return { error: err.message }
@@ -2592,6 +2880,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('expenses:update', async (_e, id: string, updates: any) => {
     try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
       requireDb()
       if (updates.date && typeof updates.date === 'string') updates.date = new Date(updates.date)
       const data = await prisma.expense.update({ where: { id }, data: updates })
@@ -2599,8 +2888,18 @@ function registerIpcHandlers() {
       return { data }
     } catch (err: any) {
       if (isNetworkError(err)) {
-        syncManager.addToQueue('expenses:update', { id, updates }, id, currentUser?.id)
-        return { data: updates }
+        const clean: any = pickFields(updates, EXPENSE_FIELDS)
+        if (clean.date instanceof Date) clean.date = clean.date.toISOString()
+        const existing = localCache.getDb().prepare('SELECT * FROM expenses WHERE id=?').get(id) as any
+        const merged = existing ? { ...existing, ...clean, updatedAt: new Date().toISOString() } : null
+        if (merged) localCache.cacheExpense(merged)
+        if (id.startsWith('local_') && syncManager.updateCreatePayload(id, clean)) {
+          console.log(`[Offline] Merged expense edits into pending create for ${id}`)
+        } else {
+          const prev = syncManager.getQueue().find(i => i.action === 'expenses:update' && i.id === id)
+          syncManager.addToQueue('expenses:update', { id, updates: { ...(prev?.payload?.updates || {}), ...clean } }, id, currentUser?.id)
+        }
+        return { data: merged || clean }
       }
       return { error: err.message }
     }
@@ -2684,53 +2983,249 @@ function registerIpcHandlers() {
 
   // ── Users (Admin) ─────────────────────────────────────────────────────────
   ipcMain.handle('users:list', async () => {
+    const fromCache = () => {
+      const d = localCache.getDb()
+      return d.prepare('SELECT id, name, email, role, createdAt, updatedAt FROM users ORDER BY createdAt DESC').all()
+    }
     try {
       requireDb()
       const data = await syncManager.withTimeout<any[]>(prisma.user.findMany({
         select: { id: true, name: true, email: true, role: true, createdAt: true, updatedAt: true },
         orderBy: { createdAt: 'desc' },
       }), READ_TIMEOUT_MS, 'users:list')
-      return { data }
+      markDbReachable()
+      // Refresh names/roles of accounts already known on this PC (renames made
+      // on another device used to stay stale here forever).
+      try {
+        const pending = pendingQueueState(currentUser?.id || '').skipIds
+        for (const u of data) if (!pending.has(u.id)) localCache.updateLocalUser(u.id, { name: u.name, email: u.email, role: u.role })
+      } catch {}
+      // Offline-created accounts waiting to sync stay visible.
+      const localOnly = (fromCache() as any[]).filter(u => typeof u.id === 'string' && u.id.startsWith('local_'))
+      return { data: [...localOnly, ...data] }
     } catch (err: any) {
       if (isNetworkError(err)) {
-        // Return cached users from local SQLite (limited)
-        const d = localCache.getDb()
-        const users = d.prepare('SELECT id, name, email, role, createdAt, updatedAt FROM users ORDER BY createdAt DESC').all()
-        return { data: users }
+        if (!err._offlineFastPath) markDbUnreachable()
+        return { data: fromCache() }
       }
       return { error: err.message }
     }
   })
 
   ipcMain.handle('users:create', async (_e, userData: any) => {
+    let hashedPassword = ''
     try {
       assertAdmin()
-      const hashedPassword = await bcrypt.hash(userData.password, 10)
+      if (!userData?.email || !userData?.name || !userData?.password) return { error: 'Name, email and password are required' }
+      hashedPassword = await bcrypt.hash(userData.password, 10)
+      requireDb()
       const data = await prisma.user.create({
         data: { email: userData.email, name: userData.name, password: hashedPassword, role: userData.role || 'ASSISTANT' },
         select: { id: true, name: true, email: true, role: true, createdAt: true, updatedAt: true },
       })
+      markDbReachable()
       localCache.cacheUser({ ...data, password: hashedPassword })
       return { data }
-    } catch (err: any) { return { error: err.message } }
+    } catch (err: any) {
+      if (err?._forbidden) return { error: err.message }
+      if (isNetworkError(err) && hashedPassword) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        if (localCache.getLocalUser(userData.email)) return { error: 'A user with this email already exists' }
+        const now = new Date().toISOString()
+        const row = { id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, email: userData.email, name: userData.name, password: hashedPassword, role: userData.role || 'ASSISTANT', createdAt: now, updatedAt: now }
+        localCache.cacheUser(row)
+        syncManager.addToQueue('users:create', { email: row.email, name: row.name, password: hashedPassword, role: row.role, localId: row.id }, row.id, currentUser?.id)
+        const { password: _pw, ...safe } = row
+        return { data: safe }
+      }
+      return { error: err.message }
+    }
   })
 
   ipcMain.handle('users:update', async (_e, id: string, updates: any) => {
+    let clean: any = {}
     try {
       assertAdmin()
-      if (updates.password) updates.password = await bcrypt.hash(updates.password, 10)
+      clean = pickFields(updates, USER_UPDATE_FIELDS)
+      if (!clean.password) delete clean.password
+      else clean.password = await bcrypt.hash(clean.password, 10)
+      if (typeof clean.name === 'string') clean.name = clean.name.trim()
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
+      requireDb()
       const data = await prisma.user.update({
         where: { id },
-        data: updates,
+        data: clean,
         select: { id: true, name: true, email: true, role: true, createdAt: true, updatedAt: true },
       })
+      markDbReachable()
+      localCache.updateLocalUser(id, clean)
+      applySelfUpdate(id, data)
       return { data }
-    } catch (err: any) { return { error: err.message } }
+    } catch (err: any) {
+      if (err?._forbidden) return { error: err.message }
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        const merged = localCache.updateLocalUser(id, clean)
+        if (id.startsWith('local_')) {
+          syncManager.updateCreatePayload(id, clean)
+        } else {
+          const prev = syncManager.getQueue().find(i => i.action === 'users:update' && i.id === id)
+          syncManager.addToQueue('users:update', { id, updates: { ...(prev?.payload?.updates || {}), ...clean } }, id, currentUser?.id)
+        }
+        const safe = merged ? { id: merged.id, name: merged.name, email: merged.email, role: merged.role, createdAt: merged.createdAt, updatedAt: merged.updatedAt } : { id, ...clean, password: undefined }
+        applySelfUpdate(id, safe)
+        return { data: safe }
+      }
+      return { error: err.message }
+    }
   })
 
   ipcMain.handle('users:delete', async (_e, id: string) => {
-    try { assertAdmin(); await prisma.user.delete({ where: { id } }); return { success: true } }
-    catch (err: any) { return { error: err.message } }
+    try {
+      assertAdmin()
+      if (id === currentUser?.id) return { error: 'You cannot delete the account you are logged in with' }
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
+      requireDb()
+      await prisma.user.delete({ where: { id } })
+      markDbReachable()
+      localCache.deleteLocalUser(id)
+      return { success: true }
+    } catch (err: any) {
+      if (err?._forbidden) return { error: err.message }
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        localCache.deleteLocalUser(id)
+        if (id.startsWith('local_')) syncManager.discardItem(id)
+        else syncManager.addToQueue('users:delete', { id }, id, currentUser?.id)
+        return { success: true }
+      }
+      return { error: err.message }
+    }
+  })
+
+  // ── Lens price list (reference prices — separate from inventory) ─────────
+  ipcMain.handle('lensPrices:list', async (_e, params: { userId: string; search?: string }) => {
+    const userId = params?.userId || currentUser?.id || ''
+    // Offline-first: the list is small and fully mirrored locally, so read
+    // the cache and refresh it from the server in the background.
+    const local = () => localCache.getLocalLensPrices(userId, params?.search)
+    if (!isDbAvailable()) return { data: local() }
+    try {
+      const rows = await syncManager.withTimeout<any[]>(prisma.lensPrice.findMany({ where: { userId } }), READ_TIMEOUT_MS, 'lensPrices:list')
+      markDbReachable()
+      const pending = pendingQueueState(userId).skipIds
+      const d = localCache.getDb()
+      d.transaction(() => { for (const r of rows) if (!pending.has(r.id)) localCache.cacheLensPrice(r) })()
+      // Drop rows deleted on another device (never local_/pending ones).
+      const serverIds = new Set(rows.map(r => r.id))
+      for (const r of localCache.getLocalLensPrices(userId)) {
+        if (!r.id.startsWith('local_') && !serverIds.has(r.id) && !pending.has(r.id)) localCache.deleteLocalLensPrice(r.id)
+      }
+      return { data: local() }
+    } catch (err: any) {
+      if (isNetworkError(err)) markDbUnreachable()
+      return { data: local() }
+    }
+  })
+
+  ipcMain.handle('lensPrices:create', async (_e, input: any) => {
+    const fields: any = cleanLensPriceData(input)
+    fields.userId = fields.userId || currentUser?.id
+    if (!fields.lensType || !fields.power) return { error: 'Lens type and power are required' }
+    try {
+      requireDb()
+      const data = await prisma.lensPrice.create({ data: fields })
+      markDbReachable()
+      localCache.cacheLensPrice(data)
+      return { data }
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        const now = new Date().toISOString()
+        const row = { ...fields, id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, createdAt: now, updatedAt: now }
+        localCache.cacheLensPrice(row)
+        syncManager.addToQueue('lensPrices:create', { ...row, localId: row.id }, row.id, currentUser?.id)
+        return { data: localCache.getLocalLensPrice(row.id) }
+      }
+      return { error: err.message }
+    }
+  })
+
+  ipcMain.handle('lensPrices:update', async (_e, id: string, updates: any) => {
+    const clean: any = cleanLensPriceData(updates)
+    delete clean.userId
+    try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
+      requireDb()
+      const data = await prisma.lensPrice.update({ where: { id }, data: clean })
+      markDbReachable()
+      localCache.cacheLensPrice(data)
+      return { data }
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        const existing = localCache.getLocalLensPrice(id)
+        if (existing) localCache.cacheLensPrice({ ...existing, ...clean, updatedAt: new Date().toISOString() })
+        if (id.startsWith('local_') && syncManager.updateCreatePayload(id, clean)) {
+          // merged into the pending create
+        } else {
+          const prev = syncManager.getQueue().find(i => i.action === 'lensPrices:update' && i.id === id)
+          syncManager.addToQueue('lensPrices:update', { id, updates: { ...(prev?.payload?.updates || {}), ...clean } }, id, currentUser?.id)
+        }
+        return { data: localCache.getLocalLensPrice(id) }
+      }
+      return { error: err.message }
+    }
+  })
+
+  ipcMain.handle('lensPrices:delete', async (_e, id: string) => {
+    try {
+      if (typeof id === 'string' && id.startsWith('local_')) throw Object.assign(new Error('local record'), { _offlineFastPath: true })
+      requireDb()
+      await prisma.lensPrice.deleteMany({ where: { id } })
+      markDbReachable()
+      localCache.deleteLocalLensPrice(id)
+      return { success: true }
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        localCache.deleteLocalLensPrice(id)
+        if (id.startsWith('local_')) syncManager.discardItem(id)
+        else syncManager.addToQueue('lensPrices:delete', { id }, id, currentUser?.id)
+        return { success: true }
+      }
+      return { error: err.message }
+    }
+  })
+
+  // Rename a whole lens type group (e.g. "HC" → "HC 1.50") in one go.
+  ipcMain.handle('lensPrices:renameGroup', async (_e, params: { userId: string; from: string; to: string }) => {
+    const userId = params?.userId || currentUser?.id || ''
+    const from = String(params?.from ?? '').trim()
+    const to = String(params?.to ?? '').trim()
+    if (!from || !to) return { error: 'Lens type name is required' }
+    if (from === to) return { success: true }
+    const rows = localCache.getLocalLensPrices(userId).filter((r: any) => r.lensType === from)
+    try {
+      requireDb()
+      await prisma.lensPrice.updateMany({ where: { userId, lensType: from }, data: { lensType: to } })
+      markDbReachable()
+      localCache.renameLocalLensPriceGroup(userId, from, to)
+      return { success: true }
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        if (!err._offlineFastPath) markDbUnreachable()
+        localCache.renameLocalLensPriceGroup(userId, from, to)
+        // Queue per-row updates (local_ rows: merge into their pending create).
+        for (const r of rows) {
+          if (r.id.startsWith('local_') && syncManager.updateCreatePayload(r.id, { lensType: to })) continue
+          const prev = syncManager.getQueue().find(i => i.action === 'lensPrices:update' && i.id === r.id)
+          syncManager.addToQueue('lensPrices:update', { id: r.id, updates: { ...(prev?.payload?.updates || {}), lensType: to } }, r.id, currentUser?.id)
+        }
+        return { success: true }
+      }
+      return { error: err.message }
+    }
   })
 
   // ── Dashboard Stats (matches web app's /api/dashboard/stats exactly) ─────

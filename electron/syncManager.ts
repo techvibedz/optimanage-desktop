@@ -349,7 +349,7 @@ export async function processQueue(
 
   // Sort queue: customers first, then prescriptions, then frames/lensTypes, then orders, then payments.
   // Frames and lens types must sync before orders because orders reference them by FK.
-  const priority: Record<string, number> = { 'customers:create': 0, 'prescriptions:create': 1, 'frames:create': 2, 'lensTypes:create': 3, 'contactLenses:create': 4, 'orders:create': 5, 'payments:create': 6 }
+  const priority: Record<string, number> = { 'users:create': 0, 'customers:create': 0, 'prescriptions:create': 1, 'frames:create': 2, 'lensTypes:create': 3, 'contactLenses:create': 4, 'lensPrices:create': 4, 'orders:create': 5, 'payments:create': 6 }
   queue.sort((a, b) => (priority[a.action] ?? 9) - (priority[b.action] ?? 9))
 
   console.log(`[SyncManager] Processing ${queue.length} queued items...`)

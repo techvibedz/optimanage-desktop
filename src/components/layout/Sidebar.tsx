@@ -11,7 +11,7 @@ const CameraBarcodeScanner = lazy(() => import('@/components/CameraBarcodeScanne
 const MobileScannerModal = lazy(() => import('@/components/MobileScannerModal'))
 import {
   LayoutDashboard, Users, ShoppingCart, FileText, CreditCard,
-  Package, Settings, Eye, LogOut, BarChart3, Sun, Moon, Zap, ScanLine, Smartphone, Calculator
+  Package, Settings, Eye, LogOut, BarChart3, Sun, Moon, Zap, ScanLine, Smartphone, Calculator, Tags
 } from 'lucide-react'
 
 const navItems = [
@@ -22,6 +22,7 @@ const navItems = [
   { title: 'nav.prescriptions', href: '/prescriptions', icon: FileText },
   { title: 'nav.lensSummary', href: '/lens-summary', icon: BarChart3 },
   { title: 'nav.lensCostCalculator', href: '/lens-cost-calculator', icon: Calculator },
+  { title: 'nav.lensPrices', href: '/lens-prices', icon: Tags },
   { title: 'nav.payments', href: '/payments', icon: CreditCard },
   { title: 'nav.inventory', href: '/inventory', icon: Package },
   { title: 'nav.userManagement', href: '/users', icon: Users, adminOnly: true },

@@ -244,10 +244,14 @@ export default function OrderDetailsPage() {
     }
   }
 
+  // Paid = Σ payment rows (same rule the main process uses for balanceDue).
+  // Orders with no payment rows (legacy) use the stored balance, like the Orders table.
   const totalPaid = useMemo(() => {
-    if (!order?.payments || !Array.isArray(order.payments)) return order?.depositAmount || 0
-    return order.payments.reduce((sum: number, p: any) => sum + (p.amount || 0), 0)
-  }, [order?.payments, order?.depositAmount])
+    if (!Array.isArray(order?.payments) || order.payments.length === 0) {
+      return Math.max(0, (order?.totalPrice || 0) - (order?.balanceDue ?? order?.totalPrice ?? 0))
+    }
+    return order.payments.reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0)
+  }, [order?.payments, order?.depositAmount, order?.balanceDue, order?.totalPrice])
 
   const remainingBalance = (order?.totalPrice || 0) - totalPaid
   const isFullyPaid = remainingBalance <= 0.01

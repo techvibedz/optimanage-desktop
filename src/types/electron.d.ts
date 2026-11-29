@@ -24,6 +24,7 @@ export interface ElectronAPI {
   logout: () => Promise<{ success?: boolean; error?: string }>
   getSession: () => Promise<{ data?: any; error?: string }>
   onLoggedOut: (callback: () => void) => () => void
+  onUserUpdated: (callback: (user: any) => void) => () => void
 
   // Customers
   getCustomers: (params: { userId: string; query?: string; limit?: number }) => Promise<{ data?: any[]; error?: string }>
@@ -67,6 +68,11 @@ export interface ElectronAPI {
   deleteContactLens: (id: string) => Promise<{ success?: boolean; error?: string }>
 
   // Payments
+  getLensPrices: (params: { userId: string; search?: string }) => Promise<{ data?: any[]; error?: string }>
+  createLensPrice: (lensPrice: any) => Promise<{ data?: any; error?: string }>
+  updateLensPrice: (id: string, updates: any) => Promise<{ data?: any; error?: string }>
+  deleteLensPrice: (id: string) => Promise<{ success?: boolean; error?: string }>
+  renameLensPriceGroup: (params: { userId: string; from: string; to: string }) => Promise<{ success?: boolean; error?: string }>
   getPayments: (params: any) => Promise<{ data?: any; error?: string }>
   createPayment: (payment: any) => Promise<{ data?: any; error?: string }>
   deletePayment: (id: string) => Promise<{ success?: boolean; error?: string }>

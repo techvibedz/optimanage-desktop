@@ -25,6 +25,7 @@ model User {
   orders           Order[]
   payments         Payment[]
   contactLenses    ContactLens[]
+  lensPrices       LensPrice[]
 }
 
 model Customer {
@@ -138,6 +139,23 @@ model ContactLens {
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+// Reference lens price list (e.g. "HMC" · power "2/4" · 1,800 DA). Separate
+// from inventory (LensType): pure price information the optician maintains.
+model LensPrice {
+  id        String   @id @default(cuid())
+  lensType  String
+  power     String
+  price     Float
+  notes     String?
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, lensType])
 }
 
 model Frame {

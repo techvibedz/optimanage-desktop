@@ -36,6 +36,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { unsub?.() }
   }, [navigate])
 
+  // The logged-in account was edited (e.g. renamed on the Users page).
+  useEffect(() => {
+    const unsub = window.electronAPI?.onUserUpdated?.((u: User) => { if (u?.id) setUser(u) })
+    return () => { unsub?.() }
+  }, [])
+
   const checkSession = async () => {
     try {
       const result = await window.electronAPI.getSession()

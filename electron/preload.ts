@@ -12,6 +12,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('auth:logged-out', handler)
     return () => { ipcRenderer.removeListener('auth:logged-out', handler) }
   },
+  onUserUpdated: (callback: (user: any) => void) => {
+    const handler = (_event: any, user: any) => callback(user)
+    ipcRenderer.on('auth:user-updated', handler)
+    return () => { ipcRenderer.removeListener('auth:user-updated', handler) }
+  },
 
   // Customers
   getCustomers: (params: any) => ipcRenderer.invoke('customers:list', params),
@@ -53,6 +58,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createContactLens: (contactLens: any) => ipcRenderer.invoke('contactLenses:create', contactLens),
   updateContactLens: (id: string, updates: any) => ipcRenderer.invoke('contactLenses:update', id, updates),
   deleteContactLens: (id: string) => ipcRenderer.invoke('contactLenses:delete', id),
+
+  // Lens price list (reference prices, separate from inventory)
+  getLensPrices: (params: { userId: string; search?: string }) => ipcRenderer.invoke('lensPrices:list', params),
+  createLensPrice: (lensPrice: any) => ipcRenderer.invoke('lensPrices:create', lensPrice),
+  updateLensPrice: (id: string, updates: any) => ipcRenderer.invoke('lensPrices:update', id, updates),
+  deleteLensPrice: (id: string) => ipcRenderer.invoke('lensPrices:delete', id),
+  renameLensPriceGroup: (params: { userId: string; from: string; to: string }) => ipcRenderer.invoke('lensPrices:renameGroup', params),
 
   // Payments
   getPayments: (params: any) => ipcRenderer.invoke('payments:list', params),

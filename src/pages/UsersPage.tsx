@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useAuth } from '@/lib/auth-context'
 import { useTranslation } from '@/lib/use-translation'
 import { toast } from 'sonner'
-import { Plus, Search, Users, Trash2, Shield } from 'lucide-react'
+import { Plus, Search, Users, Trash2, Shield, Pencil } from 'lucide-react'
 
 export default function UsersPage() {
   const { t } = useTranslation()
@@ -11,6 +11,30 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(true)
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState({ name: '', email: '', password: '', role: 'USER' })
+  const [editing, setEditing] = useState<any | null>(null)
+  const [editForm, setEditForm] = useState({ name: '', email: '', password: '', role: 'USER' })
+
+  const openEdit = (u: any) => {
+    setEditing(u)
+    setEditForm({ name: u.name || '', email: u.email || '', password: '', role: u.role || 'USER' })
+  }
+
+  const handleEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editing) return
+    if (!editForm.name.trim() || !editForm.email.trim()) { toast.error('Name and email are required'); return }
+    const updates: any = {}
+    if (editForm.name.trim() !== editing.name) updates.name = editForm.name.trim()
+    if (editForm.email.trim() !== editing.email) updates.email = editForm.email.trim()
+    if (editForm.role !== editing.role) updates.role = editForm.role
+    if (editForm.password) updates.password = editForm.password
+    if (Object.keys(updates).length === 0) { setEditing(null); return }
+    const result = await window.electronAPI.updateUser(editing.id, updates)
+    if (result.error) { toast.error(result.error); return }
+    toast.success(t('common.success'))
+    setEditing(null)
+    fetchUsers()
+  }
 
   useEffect(() => { fetchUsers() }, [])
 
@@ -99,6 +123,46 @@ export default function UsersPage() {
         </div>
       )}
 
+      {editing && (
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={() => setEditing(null)}>
+          <div className="bg-white dark:bg-gray-800 rounded-xl p-6 w-full max-w-md shadow-xl" onClick={e => e.stopPropagation()}>
+            <h2 className="text-lg font-semibold mb-4">{t('users.editUser')}</h2>
+            <form onSubmit={handleEditSubmit} className="space-y-3">
+              <div>
+                <label className="text-sm font-medium text-muted-foreground">{t('common.name')} *</label>
+                <input autoFocus value={editForm.name} onChange={e => setEditForm(p => ({ ...p, name: e.target.value }))}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-muted-foreground">{t('common.email')} *</label>
+                <input type="email" value={editForm.email} onChange={e => setEditForm(p => ({ ...p, email: e.target.value }))}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-muted-foreground">{t('common.password')}</label>
+                <input type="password" value={editForm.password} onChange={e => setEditForm(p => ({ ...p, password: e.target.value }))}
+                  placeholder={t('users.newPasswordHint')}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background" />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-muted-foreground">{t('users.role')}</label>
+                <select value={editForm.role} onChange={e => setEditForm(p => ({ ...p, role: e.target.value }))}
+                  disabled={editing.id === user?.id}
+                  className="w-full px-3 py-2 border border-border rounded-lg text-sm bg-background disabled:opacity-60">
+                  <option value="USER">User</option>
+                  <option value="ADMIN">Admin</option>
+                  <option value="ASSISTANT">Assistant</option>
+                </select>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 text-sm rounded-lg border border-border hover:bg-muted">{t('common.cancel')}</button>
+                <button type="submit" className="px-4 py-2 text-sm rounded-lg bg-primary text-primary-foreground hover:bg-primary/90">{t('common.save')}</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       <div className="data-table-container">
         {loading ? (
           <div className="table-skeleton">
@@ -122,7 +186,8 @@ export default function UsersPage() {
                   <td className="font-medium">{u.name}</td>
                   <td>{u.email}</td>
                   <td><span className={getRoleBadge(u.role)}><Shield className="inline h-3 w-3 mr-1" />{u.role}</span></td>
-                  <td>
+                  <td className="whitespace-nowrap">
+                    <button onClick={() => openEdit(u)} className="p-1.5 rounded-md hover:bg-muted" title={t('common.edit')}><Pencil className="h-4 w-4 text-muted-foreground" /></button>
                     {u.id !== user?.id && (
                       <button onClick={() => handleDelete(u.id)} className="p-1.5 rounded-md hover:bg-red-100 dark:hover:bg-red-900/30"><Trash2 className="h-4 w-4 text-red-500" /></button>
                     )}

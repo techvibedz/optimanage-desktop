@@ -22,6 +22,7 @@ const CreateOrderPage = lazy(() => import('@/pages/CreateOrderPage'))
 const OrderDetailsPage = lazy(() => import('@/pages/OrderDetailsPage'))
 const LensSummaryPage = lazy(() => import('@/pages/LensSummaryPage'))
 const LensCostCalculatorPage = lazy(() => import('@/pages/LensCostCalculatorPage'))
+const LensPricesPage = lazy(() => import('@/pages/LensPricesPage'))
 const PrescriptionDetailsPage = lazy(() => import('@/pages/PrescriptionDetailsPage'))
 const PrintFacturePage = lazy(() => import('@/pages/PrintFacturePage'))
 const PrintOrderSlipPage = lazy(() => import('@/pages/PrintOrderSlipPage'))
@@ -87,6 +88,7 @@ function AppRoutes() {
           <Route path="/quick-sale" element={<QuickSalePage />} />
           <Route path="/lens-summary" element={<LensSummaryPage />} />
           <Route path="/lens-cost-calculator" element={<LensCostCalculatorPage />} />
+          <Route path="/lens-prices" element={<LensPricesPage />} />
         </Route>
         {/* Print pages outside AppLayout — no navbar/sidebar */}
         <Route path="/orders/:id/facture" element={<ProtectedRoute><PrintFacturePage /></ProtectedRoute>} />

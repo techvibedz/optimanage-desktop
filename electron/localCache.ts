@@ -2,6 +2,7 @@ import { app } from 'electron'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import { effectiveOrderCogs, orderNetProfit } from './profit'
+import { computeOrderBalance } from './balance'
 
 // ─── Local SQLite database for offline cache ─────────────────────────────────
 let db: Database.Database | null = null
@@ -194,6 +195,18 @@ function initTables() {
       updatedAt TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS lensPrices (
+      id TEXT PRIMARY KEY,
+      lensType TEXT NOT NULL,
+      power TEXT NOT NULL,
+      price REAL NOT NULL DEFAULT 0,
+      notes TEXT,
+      sortOrder INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      userId TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS localIdMappings (
       localId TEXT PRIMARY KEY,
       serverId TEXT NOT NULL,
@@ -230,6 +243,7 @@ function initTables() {
     CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customerId);
     CREATE INDEX IF NOT EXISTS idx_orders_prescription ON orders(prescriptionId);
     CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(orderId);
+    CREATE INDEX IF NOT EXISTS idx_lens_prices_user ON lensPrices(userId, lensType, sortOrder);
   `)
 }
 
@@ -266,6 +280,22 @@ export function cacheCustomer(c: any) {
     c.insuranceProvider||null, c.insurancePolicyNumber||null, c.insuranceCoverageDetails||null,
     c.notes||null, toIso(c.createdAt), toIso(c.updatedAt), c.userId
   )
+}
+
+// Upsert only the columns present on a partial customer (list queries select
+// a subset). INSERT OR REPLACE would null out every column not selected.
+export function cacheCustomerPartial(c: any) {
+  if (!c?.id || !c.userId) return
+  const cols = ['firstName', 'lastName', 'email', 'phone', 'createdAt', 'updatedAt', 'userId'].filter(k => k in c)
+  const val = (k: string) => (k === 'createdAt' || k === 'updatedAt') ? toIso(c[k]) : (k === 'firstName' || k === 'lastName') ? (c[k] || '') : (c[k] ?? null)
+  const insertCols = ['id', ...cols]
+  if (!cols.includes('createdAt')) insertCols.push('createdAt')
+  if (!cols.includes('updatedAt')) insertCols.push('updatedAt')
+  if (!cols.includes('firstName')) insertCols.push('firstName')
+  const values = insertCols.map(k => k === 'id' ? c.id : (k in c ? val(k) : (k === 'firstName' ? '' : toIso(null))))
+  const updates = cols.map(k => `${k}=excluded.${k}`).join(', ')
+  getDb().prepare(`INSERT INTO customers (${insertCols.join(',')}) VALUES (${insertCols.map(() => '?').join(',')})
+    ON CONFLICT(id) DO UPDATE SET ${updates}`).run(...values)
 }
 
 export function cacheOrder(o: any) {
@@ -372,6 +402,87 @@ export function cacheUser(u: any) {
 
 export function getLocalUser(email: string): any {
   return getDb().prepare('SELECT * FROM users WHERE email=?').get(email) || null
+}
+
+export function getLocalUserById(id: string): any {
+  return getDb().prepare('SELECT * FROM users WHERE id=?').get(id) || null
+}
+
+// Apply a partial user update (name/email/role/hashed password) to the local
+// copy, so offline logins and the Users page reflect the change immediately.
+export function updateLocalUser(id: string, updates: { name?: string; email?: string; role?: string; password?: string }) {
+  const existing = getLocalUserById(id)
+  if (!existing) return null
+  const merged = { ...existing, ...Object.fromEntries(Object.entries(updates).filter(([, v]) => v !== undefined)), updatedAt: new Date().toISOString() }
+  cacheUser(merged)
+  return merged
+}
+
+export function deleteLocalUser(id: string) {
+  getDb().prepare('DELETE FROM users WHERE id=?').run(id)
+}
+
+// ─── Order balance — single source of truth ────────────────────────────────
+// An order's paid amount is the sum of its payment rows; balanceDue is the
+// stored copy the Orders table reads. It used to drift: deleting a payment
+// never restored the balance, so the table said "Paid" while the order details
+// (which sums the payments) said "Unpaid". Every write that touches an order's
+// payments or total now recomputes balanceDue from the rows.
+//  • fromPayments=true  → after a payment was added/removed: payments are the truth,
+//    even when none are left (balance goes back to the full total).
+//  • fromPayments=false → after a total change: legacy orders that never had
+//    payment rows keep their stored depositAmount as the paid amount.
+// depositAmount keeps its meaning and is only adjusted by depositDelta.
+export function recalcLocalOrderBalance(orderId: string, fromPayments = true, depositDelta = 0): any {
+  if (!orderId) return null
+  const d = getDb()
+  const o = d.prepare('SELECT id, totalPrice, depositAmount FROM orders WHERE id=?').get(orderId) as any
+  if (!o) return null
+  const agg = d.prepare('SELECT COUNT(*) as c, COALESCE(SUM(amount),0) as s FROM payments WHERE orderId=?').get(orderId) as any
+  const { paid, balanceDue, depositAmount } = computeOrderBalance({
+    totalPrice: o.totalPrice, depositAmount: o.depositAmount,
+    paidSum: Number(agg?.s || 0), paymentCount: agg?.c || 0, fromPayments, depositDelta,
+  })
+  d.prepare('UPDATE orders SET depositAmount=?, balanceDue=?, updatedAt=? WHERE id=?')
+    .run(depositAmount, balanceDue, new Date().toISOString(), orderId)
+  return { depositAmount, balanceDue, paid }
+}
+
+export function getLocalPayment(id: string): any {
+  return getDb().prepare('SELECT * FROM payments WHERE id=?').get(id) || null
+}
+
+// ─── Lens price list (reference prices, separate from inventory) ───────────
+export function cacheLensPrice(lp: any) {
+  getDb().prepare(`INSERT OR REPLACE INTO lensPrices (id,lensType,power,price,notes,sortOrder,createdAt,updatedAt,userId)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(
+    lp.id, String(lp.lensType ?? '').trim(), String(lp.power ?? '').trim(), Number(lp.price) || 0,
+    lp.notes || null, Number.isFinite(Number(lp.sortOrder)) ? Math.trunc(Number(lp.sortOrder)) : 0,
+    toIso(lp.createdAt), toIso(lp.updatedAt), lp.userId,
+  )
+}
+
+export function getLocalLensPrices(userId: string, search?: string): any[] {
+  const d = getDb()
+  if (search?.trim()) {
+    const s = `%${search.trim()}%`
+    return d.prepare(`SELECT * FROM lensPrices WHERE userId=? AND (lensType LIKE ? OR power LIKE ? OR notes LIKE ?)
+      ORDER BY lensType COLLATE NOCASE ASC, sortOrder ASC, createdAt ASC`).all(userId, s, s, s)
+  }
+  return d.prepare('SELECT * FROM lensPrices WHERE userId=? ORDER BY lensType COLLATE NOCASE ASC, sortOrder ASC, createdAt ASC').all(userId)
+}
+
+export function getLocalLensPrice(id: string): any {
+  return getDb().prepare('SELECT * FROM lensPrices WHERE id=?').get(id) || null
+}
+
+export function deleteLocalLensPrice(id: string) {
+  getDb().prepare('DELETE FROM lensPrices WHERE id=?').run(id)
+}
+
+export function renameLocalLensPriceGroup(userId: string, from: string, to: string) {
+  getDb().prepare('UPDATE lensPrices SET lensType=?, updatedAt=? WHERE userId=? AND lensType=?')
+    .run(to, new Date().toISOString(), userId, from)
 }
 
 export function cacheLocalIdMapping(localId: string, serverId: string, model: string) {
@@ -483,10 +594,49 @@ export function deleteLocalExpense(id: string) {
 }
 
 // ─── Bulk hydrate: download all data for a user and store locally ───────────
-export async function hydrateCache(prisma: any, userId: string) {
+export interface HydrateOptions {
+  // Records with pending (not yet synced) local changes. The server copy is
+  // older than the local one, so the hydrate must neither overwrite them nor
+  // resurrect ones deleted offline.
+  skipIds?: Set<string>
+  // Orders whose balance has a pending local payment change. Their order row
+  // is still refreshed, then the balance is recomputed from local payments.
+  recalcOrderIds?: Set<string>
+  // Called with the downloaded orders + payments before they are written, so
+  // the caller can fix drifted server balances (see main.ts).
+  beforeWrite?: (orders: any[], payments: any[]) => Promise<void>
+}
+
+// Rows the server no longer has were deleted elsewhere (another device, the
+// web/mobile app) — remove them so offline views don't show ghosts such as a
+// deleted payment still counting as paid. Never touches local_ (unsynced)
+// rows, rows with pending local changes, or rows changed in the last few
+// minutes (they may have been written while this hydrate was downloading).
+function pruneMissing(table: string, scopeSql: string, scopeArgs: any[], serverIds: Set<string>, skipIds: Set<string>, cutoffIso: string, onDelete?: (id: string) => void) {
+  const d = getDb()
+  const rows = d.prepare(`SELECT id FROM ${table} WHERE id NOT LIKE 'local_%' AND updatedAt < ? AND ${scopeSql}`).all(cutoffIso, ...scopeArgs) as any[]
+  let removed = 0
+  for (const r of rows) {
+    if (serverIds.has(r.id) || skipIds.has(r.id)) continue
+    try {
+      // One transaction per row so a cascading helper rolls back as a whole
+      // if the final delete hits a foreign key.
+      d.transaction(() => {
+        if (onDelete) onDelete(r.id)
+        else d.prepare(`DELETE FROM ${table} WHERE id=?`).run(r.id)
+      })()
+      removed++
+    } catch { /* still referenced by an unsynced local row — keep it */ }
+  }
+  if (removed > 0) console.log(`[LocalCache] Pruned ${removed} ${table} row(s) deleted on the server`)
+}
+
+export async function hydrateCache(prisma: any, userId: string, opts: HydrateOptions = {}) {
   console.log('[LocalCache] Hydrating local cache for user', userId)
+  const skipIds = opts.skipIds || new Set<string>()
+  const startedAt = Date.now()
   try {
-    const [customers, orders, payments, prescriptions, frames, lensTypes, contactLenses, settings, expenses] = await Promise.all([
+    const [customers, orders, payments, prescriptions, frames, lensTypes, contactLenses, settings, expenses, lensPrices] = await Promise.all([
       prisma.customer.findMany({ where: { userId } }),
       prisma.order.findMany({ where: { userId } }),
       prisma.payment.findMany({ where: { OR: [{ userId }, { order: { userId } }] } }),
@@ -496,7 +646,13 @@ export async function hydrateCache(prisma: any, userId: string) {
       prisma.contactLens.findMany({ where: { userId } }),
       prisma.setting.findMany({ where: { userId } }),
       prisma.expense.findMany({ where: { userId } }),
+      // Table added in v1.9 — tolerate a DB that doesn't have it yet.
+      prisma.lensPrice ? prisma.lensPrice.findMany({ where: { userId } }).catch(() => null) : Promise.resolve(null),
     ])
+
+    if (opts.beforeWrite) {
+      try { await opts.beforeWrite(orders, payments) } catch (e: any) { console.warn('[LocalCache] beforeWrite failed (continuing):', e?.message || e) }
+    }
 
     // Write in small transactions and yield to the event loop between them.
     // One giant synchronous transaction over the whole dataset blocked the
@@ -505,10 +661,11 @@ export async function hydrateCache(prisma: any, userId: string) {
     const d = getDb()
     const CHUNK = 200
     const writeChunked = async (rows: any[], cacheFn: (row: any) => void) => {
-      for (let i = 0; i < rows.length; i += CHUNK) {
-        const chunk = rows.slice(i, i + CHUNK)
+      const keep = skipIds.size ? rows.filter(r => !skipIds.has(r.id)) : rows
+      for (let i = 0; i < keep.length; i += CHUNK) {
+        const chunk = keep.slice(i, i + CHUNK)
         d.transaction(() => { for (const row of chunk) cacheFn(row) })()
-        if (i + CHUNK < rows.length) await new Promise<void>(resolve => setImmediate(resolve))
+        if (i + CHUNK < keep.length) await new Promise<void>(resolve => setImmediate(resolve))
       }
     }
     await writeChunked(customers, cacheCustomer)
@@ -520,8 +677,28 @@ export async function hydrateCache(prisma: any, userId: string) {
     await writeChunked(contactLenses, cacheContactLens)
     await writeChunked(settings, cacheSetting)
     await writeChunked(expenses, cacheExpense)
+    if (lensPrices) await writeChunked(lensPrices, cacheLensPrice)
 
-    console.log(`[LocalCache] Hydrated: ${customers.length} customers, ${orders.length} orders, ${payments.length} payments, ${prescriptions.length} prescriptions, ${frames.length} frames, ${lensTypes.length} lensTypes, ${contactLenses.length} contactLenses`)
+    // Remove what the server no longer has (deleted on another device).
+    const cutoffIso = new Date(startedAt - 5 * 60_000).toISOString()
+    const ids = (rows: any[]) => new Set<string>(rows.map(r => r.id))
+    pruneMissing('payments', '(userId=? OR orderId IN (SELECT id FROM orders WHERE userId=?))', [userId, userId], ids(payments), skipIds, cutoffIso)
+    pruneMissing('orders', 'userId=?', [userId], ids(orders), skipIds, cutoffIso, deleteLocalOrder)
+    pruneMissing('prescriptions', 'customerId IN (SELECT id FROM customers WHERE userId=?)', [userId], ids(prescriptions), skipIds, cutoffIso)
+    pruneMissing('customers', 'userId=?', [userId], ids(customers), skipIds, cutoffIso, deleteLocalCustomer)
+    pruneMissing('frames', 'userId=?', [userId], ids(frames), skipIds, cutoffIso, deleteLocalFrame)
+    pruneMissing('lensTypes', 'userId=?', [userId], ids(lensTypes), skipIds, cutoffIso)
+    pruneMissing('contactLenses', 'userId=?', [userId], ids(contactLenses), skipIds, cutoffIso)
+    pruneMissing('expenses', 'userId=?', [userId], ids(expenses), skipIds, cutoffIso)
+    if (lensPrices) pruneMissing('lensPrices', 'userId=?', [userId], ids(lensPrices), skipIds, cutoffIso)
+
+    // Orders with pending offline payment changes: the server row doesn't
+    // know about them yet, so recompute from the local payment rows.
+    if (opts.recalcOrderIds?.size) {
+      d.transaction(() => { for (const oid of opts.recalcOrderIds!) recalcLocalOrderBalance(oid, true) })()
+    }
+
+    console.log(`[LocalCache] Hydrated: ${customers.length} customers, ${orders.length} orders, ${payments.length} payments, ${prescriptions.length} prescriptions, ${frames.length} frames, ${lensTypes.length} lensTypes, ${contactLenses.length} contactLenses, ${lensPrices?.length ?? 0} lensPrices`)
   } catch (err: any) {
     console.error('[LocalCache] Hydration failed:', err.message)
   }
@@ -576,9 +753,10 @@ export function getLocalOrders(userId: string, params: any = {}): { orders: any[
     args.push(new Date(params.endDate).toISOString())
   }
 
-  if (params.paymentStatus === 'paid') where += ' AND o.balanceDue <= 0'
-  else if (params.paymentStatus === 'partial') where += ' AND o.balanceDue > 0 AND o.depositAmount > 0'
-  else if (params.paymentStatus === 'unpaid') where += ' AND o.balanceDue > 0 AND o.depositAmount = 0'
+  // Same rule as the table badge: paid / partial (something paid) / unpaid.
+  if (params.paymentStatus === 'paid') where += ' AND o.balanceDue <= 0.01'
+  else if (params.paymentStatus === 'partial') where += ' AND o.balanceDue > 0.01 AND o.balanceDue < o.totalPrice'
+  else if (params.paymentStatus === 'unpaid') where += ' AND o.balanceDue > 0.01 AND o.balanceDue >= o.totalPrice'
 
   if (params.hasBalance === 'true') where += ' AND o.balanceDue > 0'
 
@@ -844,20 +1022,11 @@ export function createLocalPayment(data: any): any {
     data.receiptNumber = `RCT-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   }
   const row = { ...data, id, createdAt: now, updatedAt: now }
-  cachePayment(row)
-
-  // Update order balance locally
-  if (data.orderId) {
-    const order = d.prepare('SELECT balanceDue, depositAmount FROM orders WHERE id=?').get(data.orderId) as any
-    if (order) {
-      d.prepare('UPDATE orders SET balanceDue=?, depositAmount=?, updatedAt=? WHERE id=?').run(
-        Math.max(0, (order.balanceDue || 0) - data.amount),
-        (order.depositAmount || 0) + data.amount,
-        now,
-        data.orderId
-      )
-    }
-  }
+  d.transaction(() => {
+    cachePayment(row)
+    // Order balance = total − Σ payments (same rule as online and sync).
+    if (data.orderId) recalcLocalOrderBalance(data.orderId, true, Number(data.amount) || 0)
+  })()
   return row
 }
 
